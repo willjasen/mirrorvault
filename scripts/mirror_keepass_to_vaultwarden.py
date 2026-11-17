@@ -41,7 +41,6 @@ DEFAULT_KEY_DIR = "keys"
 SIGNING_PRIVATE_KEY = "p256-signing-private.pem"
 SIGNING_PUBLIC_KEY = "p256-signing-public.pem"
 
-
 def export_timestamp() -> str:
     return datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
 
@@ -301,7 +300,45 @@ def item_to_dict(entry: Any, db_name: str) -> Dict[str, Any]:
         "history": history_entries,
         "created": getattr(entry, "created", None),
         "last_modified": getattr(entry, "last_modified", None),
+        "has_passkey": has_keepass_passkey(entry),
     }
+
+
+def _entry_custom_properties(entry: Any) -> Dict[str, Any]:
+    properties = getattr(entry, "custom_properties", None)
+    if properties is not None:
+        return {str(key): value for key, value in properties.items()}
+    # pykeepass stores custom strings as ProtectedString children in KeePass XML.
+    result: Dict[str, Any] = {}
+    for string_node in getattr(entry, "strings", []):
+        key = getattr(string_node, "key", None)
+        if key:
+            result[str(key)] = getattr(string_node, "value", None)
+    return result
+
+
+def has_keepass_passkey(entry: Any) -> bool:
+    """Return whether an entry contains any KeePassXC passkey attributes."""
+    properties = _entry_custom_properties(entry)
+    return any(name.startswith("KPEX_PASSKEY_") for name in properties)
+
+
+def count_keepass_passkeys(entries: Iterable[Any]) -> int:
+    """Count detected credentials without reading entry titles or field values."""
+    return sum(1 for entry in entries if has_keepass_passkey(entry))
+
+
+def require_no_unsupported_passkeys(db_path: Path, password: str, key_file: str | None = None) -> None:
+    """Fail closed before import because Vaultwarden has no supported KPEX mapping."""
+    kp = PyKeePass(str(db_path), password=password, keyfile=optional_path_value(key_file))
+    passkey_count = count_keepass_passkeys(kp.entries)
+    if passkey_count:
+        raise SystemExit(
+            f"Import stopped: {passkey_count} KeePassXC passkey entr{'y' if passkey_count == 1 else 'ies'} "
+            "cannot be migrated as usable Vaultwarden passkeys by the supported import path. "
+            "No Vaultwarden changes were made. Keep the source database and transfer these credentials "
+            "using a passkey-compatible provider workflow."
+        )
 
 
 def export_database(
@@ -350,6 +387,7 @@ def summarize_items(data: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         "with_attachments": sum(1 for item in items if item.get("attachments")),
         "with_history": sum(1 for item in items if item.get("history")),
         "with_otp": sum(1 for item in items if item.get("otp")),
+        "with_passkeys": sum(1 for item in items if item.get("has_passkey")),
         "groups": sorted({item.get("group") for item in items if item.get("group")}),
     }
     return summary
@@ -418,8 +456,12 @@ def import_with_bitwarden_cli(
     temp_dir: Path,
     key_dir: Path,
     cli: str = "bw",
+    key_file: str | None = None,
 ) -> None:
     """Use Bitwarden's supported encrypted KeePass import path."""
+    # Detect unsupported passkeys before checking or invoking the CLI, so even
+    # setup failures cannot obscure the data-loss warning.
+    require_no_unsupported_passkeys(db_path, keepass_password, key_file)
     if not shutil.which(cli):
         raise SystemExit(
             "Bitwarden CLI not found. Install it, configure the Vaultwarden server, "
@@ -434,8 +476,12 @@ def import_with_bitwarden_cli(
     signing_keys = ensure_signing_keypair(key_dir)
     encrypted_xml_path = run_temp_dir / f"{slugify(db_path.stem)}-keepass.xml.age"
     try:
+        export_command = ["keepassxc-cli", "export", "-q"]
+        if key_file:
+            export_command.extend(["-k", key_file])
+        export_command.extend(["-f", "xml", str(db_path)])
         export = subprocess.run(
-            ["keepassxc-cli", "export", "-q", "-f", "xml", str(db_path)],
+            export_command,
             input=f"{keepass_password}\n",
             text=True,
             capture_output=True,
@@ -878,7 +924,11 @@ def bitwarden_item_group_path(
     folder_id = item.get("folderId")
     if folder_id and folder_id in folders_by_id:
         return folders_by_id[folder_id]
-    collection_ids = [collection_id for collection_id in item.get("collectionIds", []) if collection_id in collections_by_id]
+    collection_ids = [
+        collection_id
+        for collection_id in (item.get("collectionIds") or [])
+        if collection_id in collections_by_id
+    ]
     if collection_ids:
         return collections_by_id[collection_ids[0]]
     if item.get("organizationId"):
@@ -1531,6 +1581,9 @@ def main() -> None:
                 temp_dir=temp_dir,
                 key_dir=key_dir,
                 cli=bw_cli,
+                key_file=optional_path_value(
+                    args.key_file or database_value(database, globals_, "keepass_key_file")
+                ),
             )
             results.append({"database": database_paths[0].stem, "imported": True, "organization_id": org_id})
             logger.write("database_completed", direction=direction, result=results[-1])
@@ -1567,6 +1620,19 @@ def main() -> None:
         logger.write("run_completed", direction=direction, database_count=len(results))
         print(json.dumps({"databases": results}, indent=2))
         return
+
+    if mode == "keepass_to_vaultwarden" and not args.dry_run:
+        # Scan every source before creating staging files, making network calls,
+        # or attempting the legacy API path.
+        for database in databases:
+            source_paths = [args.db_path] if args.db_path else ([args.db_dir] if args.db_dir else database_source_paths(database))
+            database_paths = [db_path for source_path in source_paths for db_path in iter_kdbx_files(source_path)]
+            for db_path in database_paths:
+                require_no_unsupported_passkeys(
+                    db_path,
+                    args.password or database_value(database, globals_, "keepass_password") or "",
+                    args.key_file or database_value(database, globals_, "keepass_key_file"),
+                )
 
     timestamp = export_timestamp()
     run_temp_dir = temp_dir / f"keepass-export-{timestamp}"

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sys
+import secrets
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -16,6 +17,7 @@ import mirror_keepass_to_vaultwarden as mirror
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="vaultwarden-keepass-groups-") as temp_dir:
         db_path = Path(temp_dir) / "backup.kdbx"
+        database_password = secrets.token_urlsafe(32)
         vault_export = {
             "folders": [{"id": "folder-1", "name": "Personal/Email"}],
             "collections": [
@@ -44,6 +46,12 @@ def main() -> None:
                     "organizationId": "org-1",
                     "collectionIds": ["collection-2"],
                     "login": {"username": "acct", "password": "secret"},
+                },
+                {
+                    "type": 1,
+                    "name": "Login with null collections",
+                    "collectionIds": None,
+                    "login": {"username": "plain", "password": "secret"},
                 },
             ],
         }
@@ -95,17 +103,18 @@ def main() -> None:
         mirror.backup_vaultwarden_to_keepass(
             vault_export,
             db_path,
-            "password",
+            database_password,
             key_file="",
             attachment_downloader=fake_attachment_downloader,
         )
-        kp = PyKeePass(str(db_path), password="password")
+        kp = PyKeePass(str(db_path), password=database_password)
         groups_by_entry = {entry.title: "/".join(entry.group.path) for entry in kp.entries}
 
         expected = {
             "Personal Login": "Personal/Email",
             "Server Login": "Engineering/Servers",
             "Finance Login": "Finance",
+            "Login with null collections": "",
         }
         if groups_by_entry != expected:
             raise AssertionError(f"unexpected groups: {groups_by_entry}")
