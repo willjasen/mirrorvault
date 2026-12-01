@@ -1,5 +1,30 @@
 # mirrorvault
 
+## Rust CLI (primary entry point)
+
+The Rust CLI is the primary entry point for the migrated workflows. Build and
+run it with:
+
+```bash
+cargo build --release
+./target/release/mirrorvault --help
+```
+
+The repository also includes a convenience launcher:
+
+```bash
+scripts/mirror_keepass_to_vaultwarden --help
+```
+
+The launcher builds and runs the Rust binary automatically. The Rust CLI provides native KeePass database opening, dry-run summaries,
+passkey fail-closed scanning, config permission enforcement, and the supported
+Bitwarden CLI encrypted import route.
+
+Vaultwarden-to-KeePass backups and attachment/history synchronization have not
+yet been ported; use the legacy Python script for those workflows until Rust
+feature parity is complete. The Python script is not the primary entry point
+for supported Rust workflows.
+
 a small proof-of-concept project for testing a strongbox/keepass export -> vaultwarden mirror while preserving item history and attachments as much as the target api allows. functionality to mirror from vaultwarden to keepass has also been added.
 
 i was able to successfully import two keepass databases into vaultwarden, retaining attachments and history from keepass.
