@@ -22,15 +22,15 @@ Bitwarden CLI encrypted import route. It reads `global.mode` (including the
 legacy aliases), allows `--vaultwarden-to-keepass` to override it, resolves
 each configured database's paths and credentials independently, and resolves
 organization names through the unlocked Bitwarden CLI when needed. The Rust
-CLI currently supports KeePass-to-Vaultwarden reports and `--bw-cli` imports;
-reverse backups, attachment/history synchronization, and direct API imports
-remain Python-only. Unsupported Rust operations stop with an actionable error
-instead of silently succeeding.
+CLI currently supports KeePass-to-Vaultwarden reports, `--bw-cli` imports, and
+`--bw-attachments`; reverse backups and direct API imports remain Python-only.
+Unsupported Rust operations stop with an actionable error instead of silently
+succeeding.
 
-Vaultwarden-to-KeePass backups and attachment/history synchronization have not
-yet been ported; use the legacy Python script for those workflows until Rust
-feature parity is complete. The Python script is not the primary entry point
-for supported Rust workflows.
+Vaultwarden-to-KeePass backups have not yet been ported; use the legacy Python
+script for that workflow until Rust feature parity is complete. KeePass
+attachment and history synchronization is available through `--bw-attachments`.
+The Python script is not the primary entry point for supported Rust workflows.
 
 a small proof-of-concept project for testing a strongbox/keepass export -> vaultwarden mirror while preserving item history and attachments as much as the target api allows. functionality to mirror from vaultwarden to keepass has also been added.
 
@@ -85,7 +85,7 @@ available for a single path. Command-line values override the corresponding
 configuration values. The Python CLI supports both `vaultwarden_to_keepass`
 backups and `keepass_to_vaultwarden` workflows; the Rust CLI accepts those mode
 names and aliases but currently implements only KeePass reports and the
-supported `--bw-cli` import route.
+supported `--bw-cli` import and `--bw-attachments` routes.
 Each run writes a JSON-lines log under `logs/`; temporary raw exports and
 downloaded attachments are staged under `temp/` as age-encrypted files using a
 fresh post-quantum age identity kept only in memory for that run. Both folders
