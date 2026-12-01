@@ -1,4 +1,5 @@
-use anyhow::{Result, bail};
+use ::keepass::Database;
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use mirrorvault::{config, keepass, security};
 use std::path::{Path, PathBuf};
@@ -75,7 +76,11 @@ fn iter_kdbx_files(path: &Path) -> Result<Vec<PathBuf>> {
 
 fn require_no_passkeys(path: &Path, password: &str, key_file: Option<&Path>) -> Result<()> {
     let database = keepass::open_database(path, password, key_file)?;
-    let count = keepass::count_passkeys(&database);
+    refuse_passkeys(&database)
+}
+
+fn refuse_passkeys(database: &Database) -> Result<()> {
+    let count = keepass::count_passkeys(database);
     if count > 0 {
         bail!(
             "Import stopped: {} KeePassXC passkey entr{} cannot be migrated as usable Vaultwarden passkeys by the supported import path. No Vaultwarden changes were made. Keep the source database and transfer these credentials using a passkey-compatible provider workflow.",
@@ -93,22 +98,57 @@ fn configure_bw_server(url: &str, cli: &str) -> Result<()> {
     if !status.status.success() {
         bail!("Bitwarden CLI is not ready. Configure and unlock it before retrying.");
     }
-    let text = String::from_utf8_lossy(&status.stdout);
-    let json: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
-    let server_url = json.get("serverUrl").and_then(|v| v.as_str());
-    if server_url.is_none() {
-        bail!("Could not verify the Bitwarden CLI server.");
+    let text = String::from_utf8(status.stdout).context("Bitwarden CLI status was not UTF-8")?;
+    verify_bw_status(&text, url)
+}
+
+fn verify_bw_status(status_text: &str, url: &str) -> Result<()> {
+    let json: serde_json::Value =
+        serde_json::from_str(status_text).context("Could not parse Bitwarden CLI status.")?;
+    if json.get("status").and_then(|value| value.as_str()) != Some("unlocked") {
+        bail!("Bitwarden CLI is locked. Unlock it before retrying.");
     }
+    let server_url = json
+        .get("serverUrl")
+        .and_then(|value| value.as_str())
+        .context("Could not verify the Bitwarden CLI server.")?;
     let configured = security::normalized_server_url(url)?;
-    let actual = security::normalized_server_url(server_url.unwrap())?;
+    let actual = security::normalized_server_url(server_url)?;
     if configured != actual {
         bail!(
             "Bitwarden CLI is configured for {}, not the configured Vaultwarden URL {}.",
-            server_url.unwrap(),
+            server_url,
             url
         );
     }
     Ok(())
+}
+
+fn with_private_staging_dir<T>(
+    temp_dir: &Path,
+    operation: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    std::fs::create_dir_all(temp_dir)?;
+    let staging = tempfile::Builder::new()
+        .prefix("keepass-import-")
+        .tempdir_in(temp_dir)
+        .context("could not create private import staging directory")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o700))?;
+    }
+
+    let result = operation(staging.path());
+    let cleanup = staging.close();
+    match (result, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(error)) => Err(error).context("could not clean up import staging directory"),
+        (Err(error), Err(cleanup_error)) => Err(error).context(format!(
+            "could not clean up import staging directory: {cleanup_error}"
+        )),
+    }
 }
 
 fn import_with_bw(
@@ -131,48 +171,44 @@ fn import_with_bw(
     if !security::command_exists("keepassxc-cli") {
         bail!("keepassxc-cli is required for the supported encrypted import path.");
     }
-    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
-    let run_dir = temp_dir.join(format!(
-        "keepass-import-{}-{}",
-        path.file_stem().unwrap_or_default().to_string_lossy(),
-        timestamp
-    ));
-    std::fs::create_dir_all(&run_dir)?;
-    let (identity, recipient) = security::generate_age_identity()?;
-    let xml_path = run_dir.join("keepass.xml.age");
-    let mut export = Command::new("keepassxc-cli");
-    export.arg("export").arg("-q");
-    if let Some(key_file) = key_file {
-        export.args(["-k"]).arg(key_file);
-    }
-    export.args(["-f", "xml"]).arg(path);
-    export.stdin(std::process::Stdio::piped());
-    export.stdout(std::process::Stdio::piped());
-    let mut child = export.spawn()?;
-    use std::io::Write;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{}\n", password).as_bytes())?;
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        bail!("KeePassXC export failed.");
-    }
-    security::encrypt_bytes(&output.stdout, &xml_path, &recipient)?;
-    security::sign_and_verify(&xml_path, key_dir)?;
-    let decrypted = security::decrypt_file(&xml_path, &identity)?;
-    let mut command = vec![bw.to_string(), "import".to_string()];
-    if let Some(org_id) = org_id {
-        command.push("--organizationid".to_string());
-        command.push(org_id.to_string());
-    }
-    command.push("keepass2xml".to_string());
-    command.push("{fifo}".to_string());
-    security::run_with_fifo(&command, &decrypted, &run_dir, "keepass.xml")?;
-    let _ = Command::new(bw).arg("sync").status();
-    let _ = std::fs::remove_dir_all(&run_dir);
-    Ok(())
+    with_private_staging_dir(temp_dir, |run_dir| {
+        let (identity, recipient) = security::generate_age_identity()?;
+        let xml_path = run_dir.join("keepass.xml.age");
+        let mut export = Command::new("keepassxc-cli");
+        export.arg("export").arg("-q");
+        if let Some(key_file) = key_file {
+            export.args(["-k"]).arg(key_file);
+        }
+        export.args(["-f", "xml"]).arg(path);
+        export.stdin(std::process::Stdio::piped());
+        export.stdout(std::process::Stdio::piped());
+        let mut child = export.spawn()?;
+        security::write_child_stdin(
+            &mut child,
+            format!("{}\n", password).as_bytes(),
+            "failed to provide KeePass password",
+        )?;
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            bail!("KeePassXC export failed.");
+        }
+        security::encrypt_bytes(&output.stdout, &xml_path, &recipient)?;
+        security::sign_file(&xml_path, key_dir)?;
+        let decrypted = security::decrypt_verified_file(&xml_path, &identity, key_dir)?;
+        let mut command = vec![bw.to_string(), "import".to_string()];
+        if let Some(org_id) = org_id {
+            command.push("--organizationid".to_string());
+            command.push(org_id.to_string());
+        }
+        command.push("keepass2xml".to_string());
+        command.push("{fifo}".to_string());
+        security::run_with_fifo(&command, &decrypted, run_dir, "keepass.xml")?;
+        let status = Command::new(bw).arg("sync").status()?;
+        if !status.success() {
+            bail!("Bitwarden CLI sync failed after import.");
+        }
+        Ok(())
+    })
 }
 
 fn main() -> Result<()> {
@@ -180,6 +216,7 @@ fn main() -> Result<()> {
     if cli.bw_attachments && cli.dry_run {
         bail!("--bw-attachments cannot be combined with --dry-run.");
     }
+
     let config = config::load_config(&cli.config_file)?;
     let globals = &config.global;
     let vault_url = cli
@@ -284,4 +321,87 @@ fn main() -> Result<()> {
 
     let _ = output_dir;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::keepass::db::fields;
+
+    #[test]
+    fn bitwarden_status_requires_unlocked_session_and_matching_server() {
+        assert!(
+            verify_bw_status(
+                r#"{"status":"locked","serverUrl":"https://vault.example.test"}"#,
+                "https://vault.example.test"
+            )
+            .is_err()
+        );
+        assert!(
+            verify_bw_status(
+                r#"{"status":"unlocked","serverUrl":"https://wrong.example.test"}"#,
+                "https://vault.example.test"
+            )
+            .is_err()
+        );
+        assert!(
+            verify_bw_status(
+                r#"{"status":"unlocked","serverUrl":"https://vault.example.test/"}"#,
+                "https://vault.example.test"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn private_staging_directory_is_cleaned_on_success_and_failure() {
+        let root = tempfile::tempdir().unwrap();
+        for fail in [false, true] {
+            let mut staging_path = None;
+            let result = with_private_staging_dir(root.path(), |path| {
+                staging_path = Some(path.to_path_buf());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(
+                        std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                        0o700
+                    );
+                }
+                if fail {
+                    bail!("synthetic staging failure");
+                }
+                Ok(())
+            });
+            assert_eq!(result.is_err(), fail);
+            assert!(!staging_path.unwrap().exists());
+        }
+    }
+
+    #[test]
+    fn passkey_refusal_precedes_external_checks_and_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let database_path = root.path().join("synthetic.kdbx");
+        let staging_path = root.path().join("staging");
+        let mut database = Database::new();
+        database.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Synthetic passkey");
+            entry.set_unprotected("KPEX_PASSKEY_CREDENTIAL_ID", "synthetic-id");
+        });
+        assert!(refuse_passkeys(&database).is_err());
+
+        let error = import_with_bw(
+            &database_path,
+            "",
+            None,
+            "http://invalid.example.test",
+            None,
+            "missing-bw-cli",
+            &staging_path,
+            &root.path().join("keys"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("could not open"));
+        assert!(!staging_path.exists());
+    }
 }
