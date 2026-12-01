@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -308,6 +309,207 @@ fn attach_preserved_data(
     Ok(serde_json::json!({"uploaded": uploaded, "skipped": skipped}))
 }
 
+fn resolve_mode(cli: &Cli, config: &config::Config) -> Result<String> {
+    let mode = if cli.vaultwarden_to_keepass {
+        "vaultwarden_to_keepass"
+    } else {
+        let value = config::value(&config.global, "mode")
+            .unwrap_or_else(|| "keepass_to_vaultwarden".to_string());
+        return match value.to_lowercase().replace('-', "_").as_str() {
+            "bw_to_keepass" | "bitwarden_to_keepass" | "vaultwarden_to_keepass" => Ok("vaultwarden_to_keepass".to_string()),
+            "keepass_to_bw" | "keepass_to_bitwarden" | "keepass_to_vaultwarden" => Ok("keepass_to_vaultwarden".to_string()),
+            _ => bail!("Unsupported global.mode. Use 'vaultwarden_to_keepass' or 'keepass_to_vaultwarden'."),
+        };
+    };
+    let normalized = mode.to_lowercase().replace('-', "_");
+    match normalized.as_str() {
+        "bw_to_keepass" | "bitwarden_to_keepass" | "vaultwarden_to_keepass" => Ok("vaultwarden_to_keepass".to_string()),
+        "keepass_to_bw" | "keepass_to_bitwarden" | "keepass_to_vaultwarden" => Ok("keepass_to_vaultwarden".to_string()),
+        _ => bail!("Unsupported global.mode. Use 'vaultwarden_to_keepass' or 'keepass_to_vaultwarden'."),
+    }
+}
+
+fn export_name(database: &BTreeMap<String, serde_json::Value>, globals: &BTreeMap<String, serde_json::Value>, fallback: &str) -> String {
+    config::database_value(database, globals, "vaultwarden_organization_name")
+        .or_else(|| config::database_value(database, globals, "vaultwarden_organization_id"))
+        .or_else(|| config::database_value(database, globals, "vaultwarden_username"))
+        .or_else(|| config::database_value(database, globals, "vaultwarden_email"))
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn merge_attachment_metadata(vault_export: &mut serde_json::Value, live_items: &[serde_json::Value]) {
+    let live_by_id: BTreeMap<String, &serde_json::Value> = live_items.iter()
+        .filter_map(|item| item.get("id").and_then(|v| v.as_str()).map(|id| (id.to_string(), item)))
+        .collect();
+    if let Some(items) = vault_export.get_mut("items").and_then(|v| v.as_array_mut()) {
+        for item in items {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str())
+                && let Some(live) = live_by_id.get(id)
+                && let Some(attachments) = live.get("attachments")
+            {
+                item.as_object_mut().unwrap().insert("attachments".to_string(), attachments.clone());
+            }
+        }
+    }
+}
+
+fn reverse_backup(
+    label: &str,
+    output_dir: &Path,
+    temp_dir: &Path,
+    key_dir: &Path,
+    backup_db: &Path,
+    keepass_password: &str,
+    keepass_key_file: Option<&Path>,
+    vault_url: Option<&str>,
+    organization_name: Option<&str>,
+    organization_id: Option<&str>,
+    bw: &str,
+    dry_run: bool,
+    overwrite: bool,
+) -> Result<serde_json::Value> {
+    if !security::command_exists(bw) {
+        bail!("Bitwarden CLI not found. Install it, configure the Vaultwarden server, unlock it, then rerun.");
+    }
+    if env::var_os("BW_SESSION").is_none() {
+        bail!("Export BW_SESSION=\"$(bw unlock --raw)\" before running a Vaultwarden backup.");
+    }
+    if let Some(url) = vault_url {
+        configure_bw_server(url, bw)?;
+    }
+    let status = Command::new(bw).arg("status").output()?;
+    if !status.status.success() {
+        bail!("Bitwarden CLI is not ready. Configure and unlock it before retrying.");
+    }
+
+    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let run_dir = temp_dir.join(format!("vaultwarden-{}-{}", keepass::slugify(label), timestamp));
+    std::fs::create_dir_all(&run_dir)?;
+    let result = (|| -> Result<serde_json::Value> {
+        let resolved_org_id = if organization_id.is_some() {
+            organization_id.map(str::to_string)
+        } else if let Some(name) = organization_name {
+            let listed = Command::new(bw).args(["list", "organizations", "--raw"]).output()?;
+            if !listed.status.success() {
+                bail!("Could not list Vaultwarden organizations.");
+            }
+            let organizations: Vec<serde_json::Value> = serde_json::from_slice(&listed.stdout)?;
+            organizations.iter().find_map(|organization| {
+                let org_name = organization.get("name").and_then(|v| v.as_str());
+                let org_id = organization.get("id").and_then(|v| v.as_str());
+                if org_name == Some(name) || org_id == Some(name) { org_id.map(str::to_string) } else { None }
+            }).or_else(|| {
+                // Preserve the existing CLI error as a result for the caller.
+                None
+            })
+        } else {
+            None
+        };
+        if organization_name.is_some() && resolved_org_id.is_none() {
+            bail!("Could not find Vaultwarden organization named {:?}.", organization_name);
+        }
+        let (identity, recipient) = security::generate_age_identity()?;
+        let export_path = run_dir.join(format!("vaultwarden-export-{}.json.age", keepass::slugify(label)));
+        let mut export_command = vec![bw.to_string(), "--raw".to_string(), "export".to_string(), "--format".to_string(), "json".to_string()];
+        if let Some(org_id) = resolved_org_id.as_deref() {
+            export_command.push("--organizationid".to_string());
+            export_command.push(org_id.to_string());
+        }
+        let export_output = Command::new(&export_command[0]).args(&export_command[1..]).output()?;
+        if !export_output.status.success() {
+            bail!("Vaultwarden export failed.");
+        }
+        security::encrypt_bytes(&export_output.stdout, &export_path, &recipient)?;
+        security::sign_and_verify(&export_path, key_dir)?;
+        let mut vault_export: serde_json::Value = serde_json::from_slice(&security::decrypt_file(&export_path, &identity)?)?;
+
+        let mut list_command = vec![bw.to_string(), "list".to_string(), "items".to_string(), "--raw".to_string()];
+        if let Some(org_id) = resolved_org_id.as_deref() {
+            list_command.push("--organizationid".to_string());
+            list_command.push(org_id.to_string());
+        }
+        let listed = Command::new(&list_command[0]).args(&list_command[1..]).output()?;
+        if listed.status.success()
+            && let Ok(live_items) = serde_json::from_slice::<Vec<serde_json::Value>>(&listed.stdout)
+        {
+            merge_attachment_metadata(&mut vault_export, &live_items);
+        }
+        if resolved_org_id.is_none() {
+            if let Some(items) = vault_export.get_mut("items").and_then(|v| v.as_array_mut()) {
+                items.retain(|item| item.get("organizationId").and_then(|v| v.as_str()).is_none());
+            }
+        }
+
+        let summary = keepass::summarize_vaultwarden_export(&vault_export);
+        let final_backup = keepass::timestamp_path(backup_db, &timestamp);
+        if dry_run {
+            return Ok(serde_json::json!({
+                "dry_run": true,
+                "export_deleted": true,
+                "planned_backup": final_backup.to_string_lossy(),
+                "summary": summary
+            }));
+        }
+
+        let mut attachment_data = BTreeMap::new();
+        if let Some(items) = vault_export.get("items").and_then(|v| v.as_array()) {
+            for item in items {
+                let item_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(list) = item.get("attachments").and_then(|v| v.as_array()) {
+                    for attachment in list {
+                        let attachment_id = attachment.get("id").and_then(|v| v.as_str())
+                            .or_else(|| attachment.get("fileName").and_then(|v| v.as_str()))
+                            .unwrap_or("");
+                        if attachment_id.is_empty() || item_id.is_empty() {
+                            continue;
+                        }
+                        let mut command = vec![bw.to_string(), "get".to_string(), "attachment".to_string(), attachment_id.to_string(), "--itemid".to_string(), item_id.to_string(), "--raw".to_string()];
+                        if let Some(org_id) = resolved_org_id.as_deref() {
+                            command.push("--organizationid".to_string());
+                            command.push(org_id.to_string());
+                        }
+                        let downloaded = Command::new(&command[0]).args(&command[1..]).output()?;
+                        if !downloaded.status.success() {
+                            bail!("Vaultwarden attachment download failed.");
+                        }
+                        let staged = run_dir.join(format!("attachment-{}.age", attachment_id));
+                        security::encrypt_bytes(&downloaded.stdout, &staged, &recipient)?;
+                        security::sign_and_verify(&staged, key_dir)?;
+                        let plaintext = security::decrypt_file(&staged, &identity)?;
+                        let filename = attachment.get("fileName").and_then(|v| v.as_str())
+                            .or_else(|| attachment.get("name").and_then(|v| v.as_str()))
+                            .unwrap_or(attachment_id);
+                        attachment_data.insert(attachment_id.to_string(), (filename.to_string(), plaintext));
+                    }
+                }
+            }
+        }
+
+        let temp_backup = run_dir.join(final_backup.file_name().unwrap_or_default());
+        let result = keepass::backup_vaultwarden_to_keepass_with_attachments(
+            &vault_export,
+            &temp_backup,
+            keepass_password,
+            keepass_key_file,
+            overwrite,
+            &attachment_data,
+        )?;
+        std::fs::create_dir_all(output_dir)?;
+        if let Some(parent) = final_backup.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if final_backup.exists() && !overwrite {
+            bail!("{} already exists. Pass --overwrite-backup to replace it.", final_backup.display());
+        }
+        std::fs::copy(&temp_backup, &final_backup)?;
+        let mut json = serde_json::to_value(&result)?;
+        json.as_object_mut().unwrap().insert("planned_backup".to_string(), serde_json::json!(final_backup.to_string_lossy()));
+        Ok(json)
+    })();
+    let _ = std::fs::remove_dir_all(&run_dir);
+    result
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if cli.bw_attachments && cli.dry_run {
@@ -334,8 +536,60 @@ fn main() -> Result<()> {
         cli.output_dir.clone()
     };
 
-    if cli.vaultwarden_to_keepass {
-        bail!("The Rust reverse backup workflow is not implemented yet.");
+    let mode = resolve_mode(&cli, &config)?;
+    if mode == "vaultwarden_to_keepass" && (cli.bw_cli || cli.bw_attachments) {
+        bail!("--bw-cli and --bw-attachments require global.mode 'keepass_to_vaultwarden'.");
+    }
+    if mode == "vaultwarden_to_keepass" {
+        let mut entries: Vec<BTreeMap<String, serde_json::Value>> = config.keepass_databases.clone();
+        if entries.is_empty() {
+            entries.push(BTreeMap::new());
+        }
+        let mut results = Vec::new();
+        for (index, database) in entries.iter().enumerate() {
+            let label = format!("{}",
+                config::database_value(database, globals, "vaultwarden_organization_name")
+                    .or_else(|| config::database_value(database, globals, "vaultwarden_username"))
+                    .or_else(|| config::database_value(database, globals, "vaultwarden_email"))
+                    .unwrap_or_else(|| (index + 1).to_string())
+            );
+            let export_name = export_name(database, globals, &label);
+            let password = cli.password.clone()
+                .or_else(|| config::database_value(database, globals, "keepass_password"))
+                .unwrap_or_default();
+            if password.is_empty() {
+                bail!("Set keepass_password for database {} or pass --password for the backup KDBX.", label);
+            }
+            let configured_backup = cli.backup_db.clone()
+                .or_else(|| config::database_value(database, globals, "keepass_backup_path").map(PathBuf::from))
+                .unwrap_or_else(|| output_dir.join(format!("{}.kdbx", keepass::slugify(&export_name))));
+            let key_file = cli.key_file.clone()
+                .or_else(|| config::database_value(database, globals, "keepass_key_file").map(PathBuf::from));
+            let organization_name = cli.org_name.clone()
+                .or_else(|| config::database_value(database, globals, "vaultwarden_organization_name"));
+            let organization_id = cli.org_id.clone()
+                .or_else(|| config::database_value(database, globals, "vaultwarden_organization_id"));
+            let mut result = reverse_backup(
+                &export_name,
+                &output_dir,
+                &temp_dir,
+                &key_dir,
+                &configured_backup,
+                &password,
+                key_file.as_deref(),
+                vault_url.as_deref(),
+                organization_name.as_deref(),
+                organization_id.as_deref(),
+                &bw,
+                cli.dry_run,
+                cli.overwrite_backup,
+            )?;
+            result.as_object_mut().unwrap().insert("database_config".to_string(), serde_json::json!(label));
+            result.as_object_mut().unwrap().insert("vaultwarden_export_name".to_string(), serde_json::json!(export_name));
+            results.push(result);
+        }
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"databases": results}))?);
+        return Ok(());
     }
 
     let mut databases = Vec::new();
