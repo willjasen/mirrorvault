@@ -1,6 +1,8 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use mirrorvault::{config, keepass, security};
+use std::collections::HashMap;
+use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -175,6 +177,137 @@ fn import_with_bw(
     Ok(())
 }
 
+fn attach_preserved_data(
+    path: &Path,
+    password: &str,
+    key_file: Option<&Path>,
+    url: &str,
+    org_id: Option<&str>,
+    bw: &str,
+    temp_dir: &Path,
+    key_dir: &Path,
+) -> Result<serde_json::Value> {
+    require_no_passkeys(path, password, key_file)?;
+    if !security::command_exists(bw) {
+        bail!("Bitwarden CLI not found.");
+    }
+    if env::var_os("BW_SESSION").is_none() {
+        bail!("Export BW_SESSION=\"$(bw unlock --raw)\" before attaching data.");
+    }
+    configure_bw_server(url, bw)?;
+
+    let database = keepass::open_database(path, password, key_file)?;
+    let entries = keepass::collect_preserved_entries(&database);
+    let mut list_command = vec![
+        bw.to_string(),
+        "list".to_string(),
+        "items".to_string(),
+        "--raw".to_string(),
+    ];
+    if let Some(org_id) = org_id {
+        list_command.extend(["--organizationid".to_string(), org_id.to_string()]);
+    }
+    let output = Command::new(&list_command[0])
+        .args(&list_command[1..])
+        .output()?;
+    if !output.status.success() {
+        bail!("Bitwarden CLI item listing failed.");
+    }
+    let imported: Vec<serde_json::Value> =
+        serde_json::from_slice(&output.stdout).context("invalid Bitwarden item JSON")?;
+    let mut candidates: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+    for item in imported {
+        if org_id.is_none() && item.get("organizationId").is_some() {
+            continue;
+        }
+        let login = item.get("login").and_then(|v| v.as_object());
+        let uri = login
+            .and_then(|login| login.get("uris"))
+            .and_then(|uris| uris.as_array())
+            .and_then(|uris| uris.first())
+            .and_then(|uri| uri.get("uri"))
+            .and_then(|uri| uri.as_str())
+            .unwrap_or("");
+        let key = keepass::item_match_key(
+            item.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+            login
+                .and_then(|login| login.get("username"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+            uri,
+        );
+        candidates.entry(key).or_default().push(item);
+    }
+
+    std::fs::create_dir_all(temp_dir)?;
+    let staging = tempfile::Builder::new()
+        .prefix("keepass-vaultwarden-")
+        .tempdir_in(temp_dir)
+        .context("could not create attachment staging directory")?;
+    let (identity, recipient) = security::generate_age_identity()?;
+    let mut uploaded = 0usize;
+    let mut skipped = 0usize;
+    let mut sequence = 0usize;
+
+    for entry in entries {
+        let key = keepass::item_match_key(&entry.title, &entry.username, &entry.url);
+        let Some(matches) = candidates.get_mut(&key) else {
+            continue;
+        };
+        let Some(item) = matches.first().cloned() else {
+            continue;
+        };
+        matches.remove(0);
+        let item_id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .context("matched Vaultwarden item has no id")?;
+        let existing_names: std::collections::HashSet<String> = item
+            .get("attachments")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|attachment| attachment.get("fileName").and_then(|v| v.as_str()))
+            .map(str::to_string)
+            .collect();
+
+        let mut uploads = entry.attachments;
+        if let Some(history) = entry.history {
+            sequence += 1;
+            uploads.push((format!("keepass-history-{sequence}.json"), history));
+        }
+
+        for (name, bytes) in uploads {
+            if existing_names.contains(&name) {
+                skipped += 1;
+                continue;
+            }
+            let attachment_dir = tempfile::Builder::new()
+                .prefix(".entry-")
+                .tempdir_in(staging.path())
+                .context("could not create encrypted attachment directory")?;
+            let encrypted = attachment_dir.path().join("data.age");
+            security::encrypt_bytes(&bytes, &encrypted, &recipient)?;
+            security::sign_and_verify(&encrypted, key_dir)?;
+            let plaintext = security::decrypt_file(&encrypted, &identity)?;
+            let command = vec![
+                bw.to_string(),
+                "--quiet".to_string(),
+                "create".to_string(),
+                "attachment".to_string(),
+                "--file".to_string(),
+                "{fifo}".to_string(),
+                "--itemid".to_string(),
+                item_id.to_string(),
+            ];
+            security::run_with_fifo(&command, &plaintext, staging.path(), &name)?;
+            uploaded += 1;
+        }
+    }
+
+    Ok(serde_json::json!({"uploaded": uploaded, "skipped": skipped}))
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if cli.bw_attachments && cli.dry_run {
@@ -204,9 +337,6 @@ fn main() -> Result<()> {
     if cli.vaultwarden_to_keepass {
         bail!("The Rust reverse backup workflow is not implemented yet.");
     }
-    if cli.bw_attachments {
-        bail!("The Rust attachment/history synchronization workflow is not implemented yet.");
-    }
 
     let mut databases = Vec::new();
     if let Some(db) = &cli.db {
@@ -226,6 +356,47 @@ fn main() -> Result<()> {
         bail!(
             "Define keepass_databases in config.json, or pass --db/--db-dir for a single database."
         );
+    }
+
+    if cli.bw_attachments {
+        if databases.len() != 1 {
+            bail!("--bw-attachments requires exactly one KDBX.");
+        }
+        let password = cli.password.clone().unwrap_or_else(|| {
+            config
+                .keepass_databases
+                .first()
+                .and_then(|db| config::database_value(db, globals, "keepass_password"))
+                .unwrap_or_default()
+        });
+        let key_file = cli.key_file.clone().or_else(|| {
+            config
+                .keepass_databases
+                .first()
+                .and_then(|db| config::database_value(db, globals, "keepass_key_file"))
+                .map(PathBuf::from)
+        });
+        let org_id = cli.org_id.clone().or_else(|| {
+            config
+                .keepass_databases
+                .first()
+                .and_then(|db| config::database_value(db, globals, "vaultwarden_organization_id"))
+        });
+        let result = attach_preserved_data(
+            &databases[0],
+            &password,
+            key_file.as_deref(),
+            vault_url.as_deref().unwrap_or_default(),
+            org_id.as_deref(),
+            &bw,
+            &temp_dir,
+            &key_dir,
+        )?;
+        println!(
+            "{}",
+            serde_json::json!({"databases":[{"database":databases[0].file_stem().unwrap_or_default().to_string_lossy(),"uploaded":result["uploaded"],"skipped":result["skipped"],"organization_id":org_id}]})
+        );
+        return Ok(());
     }
 
     if cli.bw_cli {

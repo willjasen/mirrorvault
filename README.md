@@ -20,10 +20,10 @@ The launcher builds and runs the Rust binary automatically. The Rust CLI provide
 passkey fail-closed scanning, config permission enforcement, and the supported
 Bitwarden CLI encrypted import route.
 
-Vaultwarden-to-KeePass backups and attachment/history synchronization have not
-yet been ported; use the legacy Python script for those workflows until Rust
-feature parity is complete. The Python script is not the primary entry point
-for supported Rust workflows.
+Vaultwarden-to-KeePass backups have not yet been ported; use the legacy Python
+script for that workflow until Rust feature parity is complete. KeePass
+attachment and history synchronization is available through `--bw-attachments`.
+The Python script is not the primary entry point for supported Rust workflows.
 
 a small proof-of-concept project for testing a strongbox/keepass export -> vaultwarden mirror while preserving item history and attachments as much as the target api allows. functionality to mirror from vaultwarden to keepass has also been added.
 
