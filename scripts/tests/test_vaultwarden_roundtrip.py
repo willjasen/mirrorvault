@@ -84,6 +84,8 @@ def main() -> None:
             force_creation=True,
         )
         source_db.save()
+        source_titles = [entry.title for entry in source_db.entries]
+        print(f"KeePass -> Vaultwarden: source entry names {json.dumps(source_titles)}")
 
         mirror.import_with_bitwarden_cli(
             source,
@@ -95,18 +97,27 @@ def main() -> None:
             cli=cli,
         )
         imported_items = cli_json(cli, "list", "items", "--raw")
-        if not any(
-            item.get("name") == "Synthetic KeePass login"
+        verified_items = [
+            item
+            for item in imported_items
+            if item.get("name") == "Synthetic KeePass login"
             and (item.get("login") or {}).get("username") == "kp-user"
             and (item.get("login") or {}).get("password") == "keepass-generated-secret"
-            for item in imported_items
-        ):
+        ]
+        if not verified_items:
             raise AssertionError("KeePass item was not imported intact into Vaultwarden")
-        print("KeePass to Vaultwarden sync passed")
+        verified_titles = [item.get("name", "(untitled)") for item in verified_items]
+        print(f"KeePass -> Vaultwarden: verified Vaultwarden entry names {json.dumps(verified_titles)}")
 
         for populated in (False, True):
             destination = root / ("destination-populated.kdbx" if populated else "destination-empty.kdbx")
             destination_password, original_bytes = make_database(destination, populated=populated)
+            original = PyKeePass(str(destination), password=destination_password)
+            existing_titles = [entry.title for entry in original.entries]
+            print(
+                f"Vaultwarden -> KeePass ({'populated' if populated else 'empty'} destination): "
+                f"existing entry names before backup {json.dumps(existing_titles)}"
+            )
             backup_password = secrets.token_urlsafe(32)
             result = mirror.run_vaultwarden_to_keepass_backup(
                 label="roundtrip-test",
@@ -129,17 +140,19 @@ def main() -> None:
                 raise AssertionError("reverse sync did not create a distinct timestamped backup")
             if destination.read_bytes() != original_bytes:
                 raise AssertionError("reverse sync modified the existing KeePass database")
-            original = PyKeePass(str(destination), password=destination_password)
             expected_titles = ["KeePass-only sentinel"] if populated else []
-            if [entry.title for entry in original.entries] != expected_titles:
+            preserved_titles = [entry.title for entry in original.entries]
+            if preserved_titles != expected_titles:
                 raise AssertionError("reverse sync changed the existing KeePass entries")
             restored = PyKeePass(str(backup_path), password=backup_password)
-            if not any(entry.title == "Synthetic KeePass login" for entry in restored.entries):
+            backup_titles = [entry.title for entry in restored.entries]
+            if "Synthetic KeePass login" not in backup_titles:
                 raise AssertionError("Vaultwarden item is missing from the KeePass backup")
             print(
-                "Vaultwarden to KeePass sync passed with "
-                + ("populated" if populated else "empty")
-                + " destination"
+                f"Vaultwarden -> KeePass ({'populated' if populated else 'empty'} destination): "
+                f"backup entry names {json.dumps(backup_titles)}; "
+                f"preserved destination names {json.dumps(preserved_titles)}; "
+                "original bytes unchanged"
             )
 
 
