@@ -129,8 +129,14 @@ Dry-run summaries include a passkey count. Live KeePass-to-Vaultwarden imports
 stop before staging or contacting the target if a KeePassXC `KPEX_PASSKEY_*`
 credential is present. The KeePass XML importer treats these attributes as
 ordinary fields, which does not create a usable passkey; the project does not
-attempt an unverified conversion. Keep the source KDBX and use a
-provider-supported passkey transfer workflow.
+attempt an unverified conversion. To migrate access safely, keep the source
+KDBX and its passkeys unchanged, create a replacement passkey in Vaultwarden
+through the relying party's supported enrollment flow, and verify sign-in with
+the replacement before removing the old credential. Do not copy KeePassXC
+private-key fields into custom fields or stage an unencrypted KeePassXC
+`.passkey` export. If the relying party or destination does not support
+replacement passkeys, retain the source KDBX and continue using its passkey
+until a supported transfer path is available.
 
 Script and test indexes are in [scripts/README.md](scripts/README.md) and
 [scripts/tests/README.md](scripts/tests/README.md).

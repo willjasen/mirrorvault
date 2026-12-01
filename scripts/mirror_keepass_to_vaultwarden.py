@@ -336,8 +336,10 @@ def require_no_unsupported_passkeys(db_path: Path, password: str, key_file: str 
         raise SystemExit(
             f"Import stopped: {passkey_count} KeePassXC passkey entr{'y' if passkey_count == 1 else 'ies'} "
             "cannot be migrated as usable Vaultwarden passkeys by the supported import path. "
-            "No Vaultwarden changes were made. Keep the source database and transfer these credentials "
-            "using a passkey-compatible provider workflow."
+            "No Vaultwarden changes were made. Keep the source database unchanged, create a replacement "
+            "passkey in Vaultwarden through the relying party's supported enrollment flow, and verify "
+            "sign-in with it before removing the old credential. Do not copy KeePassXC private-key fields "
+            "into custom fields or stage an unencrypted passkey export."
         )
 
 
