@@ -18,7 +18,14 @@ scripts/mirror_keepass_to_vaultwarden --help
 
 The launcher builds and runs the Rust binary automatically. The Rust CLI provides native KeePass database opening, dry-run summaries,
 passkey fail-closed scanning, config permission enforcement, and the supported
-Bitwarden CLI encrypted import route.
+Bitwarden CLI encrypted import route. It reads `global.mode` (including the
+legacy aliases), allows `--vaultwarden-to-keepass` to override it, resolves
+each configured database's paths and credentials independently, and resolves
+organization names through the unlocked Bitwarden CLI when needed. The Rust
+CLI currently supports KeePass-to-Vaultwarden reports and `--bw-cli` imports;
+reverse backups, attachment/history synchronization, and direct API imports
+remain Python-only. Unsupported Rust operations stop with an actionable error
+instead of silently succeeding.
 
 Vaultwarden-to-KeePass backups and attachment/history synchronization have not
 yet been ported; use the legacy Python script for those workflows until Rust
@@ -72,10 +79,13 @@ Also install the command-line tools listed in `requirements.txt`: `age` with
 
 Then fill in your `config.json` values or pass CLI flags directly. Shared
 Vaultwarden settings live under `global`; each entry in `keepass_databases`
-defines one KeePass database or Vaultwarden backup target. A single run always
-uses `global.mode` as the direction for every configured database. Use
-`vaultwarden_to_keepass` to back up Vaultwarden into KeePass, or
-`keepass_to_vaultwarden` for KeePass-to-Vaultwarden work.
+defines one KeePass database or Vaultwarden backup target. A database's
+`keepass_paths` can contain one or more KDBX paths; `keepass_path` remains
+available for a single path. Command-line values override the corresponding
+configuration values. The Python CLI supports both `vaultwarden_to_keepass`
+backups and `keepass_to_vaultwarden` workflows; the Rust CLI accepts those mode
+names and aliases but currently implements only KeePass reports and the
+supported `--bw-cli` import route.
 Each run writes a JSON-lines log under `logs/`; temporary raw exports and
 downloaded attachments are staged under `temp/` as age-encrypted files using a
 fresh post-quantum age identity kept only in memory for that run. Both folders
