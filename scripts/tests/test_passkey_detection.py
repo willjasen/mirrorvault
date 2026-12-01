@@ -85,6 +85,9 @@ def test_rejection_does_not_leak_passkey_values() -> None:
             raise AssertionError("passkey database was not rejected")
         assert "1 KeePassXC passkey entry" in message
         assert "No Vaultwarden changes were made" in message
+        assert "Keep the source database unchanged" in message
+        assert "verify sign-in with it before removing the old credential" in message
+        assert "Do not copy KeePassXC private-key fields" in message
         assert "Synthetic passkey" not in message
         assert SYNTHETIC_PRIVATE_VALUE not in message
         assert "SYNTHETIC_CREDENTIAL_ID" not in message
