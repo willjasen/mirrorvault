@@ -1,6 +1,7 @@
 # Python dependencies installed with pip.
 pykeepass>=4.0.0
 requests>=2.32.0
+cryptography>=42.0
 
 # Required command-line tools, installed separately:
 # - age with post-quantum identity support: age-keygen -pq

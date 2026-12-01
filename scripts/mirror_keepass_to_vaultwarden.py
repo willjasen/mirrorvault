@@ -19,17 +19,22 @@ import argparse
 from datetime import datetime
 import json
 import os
+import base64
+import re
 import shutil
 import subprocess
 import tempfile
 import threading
 import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
 from urllib.parse import urlparse
 
 import requests
 from pykeepass import PyKeePass, create_database
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 
 DEFAULT_OUTPUT_DIR = "exports"
@@ -329,16 +334,143 @@ def count_keepass_passkeys(entries: Iterable[Any]) -> int:
 
 
 def require_no_unsupported_passkeys(db_path: Path, password: str, key_file: str | None = None) -> None:
-    """Fail closed before import because Vaultwarden has no supported KPEX mapping."""
+    """Validate that each KPEX entry can be represented as a Bitwarden passkey."""
     kp = PyKeePass(str(db_path), password=password, keyfile=optional_path_value(key_file))
-    passkey_count = count_keepass_passkeys(kp.entries)
-    if passkey_count:
+    unsupported_count = 0
+    for entry in kp.entries:
+        if has_keepass_passkey(entry):
+            try:
+                keepass_entry_to_bitwarden_passkey(entry)
+            except (TypeError, ValueError):
+                unsupported_count += 1
+    if unsupported_count:
         raise SystemExit(
-            f"Import stopped: {passkey_count} KeePassXC passkey entr{'y' if passkey_count == 1 else 'ies'} "
-            "cannot be migrated as usable Vaultwarden passkeys by the supported import path. "
-            "No Vaultwarden changes were made. Keep the source database and transfer these credentials "
-            "using a passkey-compatible provider workflow."
+            f"Import stopped: {unsupported_count} KeePassXC passkey entr"
+            f"{'y' if unsupported_count == 1 else 'ies'} cannot be represented as a usable Vaultwarden "
+            "passkey. This path supports only 16-byte UUID credential IDs, P-256 ECDSA keys, "
+            "backup-eligible credentials, and entries without PRF data. No Vaultwarden changes were made."
         )
+
+
+def _base64url_decode(value: str) -> bytes:
+    if not isinstance(value, str) or not value or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        raise ValueError("invalid base64url field")
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def keepass_entry_to_bitwarden_passkey(entry: Any) -> Dict[str, Any]:
+    """Map KeePassXC's KPEX values into Bitwarden's clear JSON import schema."""
+    props = _entry_custom_properties(entry)
+    required = (
+        "KPEX_PASSKEY_CREDENTIAL_ID",
+        "KPEX_PASSKEY_PRIVATE_KEY_PEM",
+        "KPEX_PASSKEY_RELYING_PARTY",
+    )
+    if any(not props.get(key) for key in required):
+        raise ValueError("missing required passkey fields")
+    if "KPEX_PASSKEY_PRF" in props:
+        raise ValueError("PRF extension data is not supported")
+    backup_eligible = str(props.get("KPEX_PASSKEY_FLAG_BE", "1")).strip().lower()
+    if backup_eligible not in {"1", "true"}:
+        raise ValueError("Bitwarden assertions require backup-eligible credentials")
+    credential_id_value = str(
+        props.get("KPEX_PASSKEY_GENERATED_USER_ID") or props["KPEX_PASSKEY_CREDENTIAL_ID"]
+    )
+    credential_id_bytes = _base64url_decode(credential_id_value)
+    if len(credential_id_bytes) != 16:
+        raise ValueError("Bitwarden requires 16-byte UUID credential IDs")
+    credential_id = str(uuid.UUID(bytes=credential_id_bytes))
+    user_handle = str(props.get("KPEX_PASSKEY_USER_HANDLE") or "")
+    if user_handle:
+        _base64url_decode(user_handle)
+    pem = str(props["KPEX_PASSKEY_PRIVATE_KEY_PEM"]).encode("utf-8")
+    private_key = serialization.load_pem_private_key(pem, password=None)
+    if not isinstance(private_key, ec.EllipticCurvePrivateKey) or not isinstance(
+        private_key.curve, ec.SECP256R1
+    ):
+        raise ValueError("only P-256 ECDSA passkeys are supported")
+    der = private_key.private_bytes(
+        serialization.Encoding.DER,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    username = str(props.get("KPEX_PASSKEY_USERNAME") or getattr(entry, "username", "") or "")
+    return {
+        "credentialId": credential_id,
+        "keyType": "public-key",
+        "keyAlgorithm": "ECDSA",
+        "keyCurve": "P-256",
+        "keyValue": base64.urlsafe_b64encode(der).decode("ascii").rstrip("="),
+        "rpId": str(props["KPEX_PASSKEY_RELYING_PARTY"]),
+        "userHandle": user_handle or None,
+        "userName": username or None,
+        "counter": "0",
+        "rpName": str(getattr(entry, "title", "") or props["KPEX_PASSKEY_RELYING_PARTY"]),
+        "userDisplayName": username or None,
+        "discoverable": "true" if user_handle else "false",
+        "creationDate": getattr(entry, "created", datetime.now().astimezone()).isoformat(),
+    }
+
+
+def bitwarden_passkey_to_keepass_properties(
+    credential: Dict[str, Any], fallback_username: str = ""
+) -> Dict[str, str]:
+    """Map a supported Bitwarden passkey record into KeePassXC KPEX attributes."""
+    if any(not credential.get(key) for key in ("credentialId", "keyValue", "rpId")):
+        raise ValueError("missing required passkey fields")
+    if credential.get("keyType") != "public-key" or credential.get("keyAlgorithm") != "ECDSA":
+        raise ValueError("unsupported passkey algorithm")
+    if credential.get("keyCurve") != "P-256":
+        raise ValueError("unsupported passkey curve")
+    if credential.get("prf") or credential.get("prfSecret"):
+        raise ValueError("PRF extension data is not supported")
+    credential_id = str(credential["credentialId"])
+    try:
+        credential_id_bytes = uuid.UUID(credential_id).bytes
+    except (ValueError, AttributeError) as exc:
+        raise ValueError("Bitwarden credential ID is not a UUID") from exc
+    kpex_credential_id = base64.urlsafe_b64encode(credential_id_bytes).decode("ascii").rstrip("=")
+    der = _base64url_decode(str(credential["keyValue"]))
+    private_key = serialization.load_der_private_key(der, password=None)
+    if not isinstance(private_key, ec.EllipticCurvePrivateKey) or not isinstance(
+        private_key.curve, ec.SECP256R1
+    ):
+        raise ValueError("only P-256 ECDSA passkeys are supported")
+    user_handle = credential.get("userHandle")
+    if user_handle:
+        _base64url_decode(str(user_handle))
+    elif str(credential.get("discoverable", "")).lower() == "true":
+        raise ValueError("discoverable credential is missing its user handle")
+    username = str(credential.get("userName") or credential.get("userDisplayName") or fallback_username)
+    return {
+        "KPEX_PASSKEY_CREDENTIAL_ID": kpex_credential_id,
+        "KPEX_PASSKEY_PRIVATE_KEY_PEM": private_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode("ascii"),
+        "KPEX_PASSKEY_RELYING_PARTY": str(credential["rpId"]),
+        "KPEX_PASSKEY_USERNAME": username,
+        **({"KPEX_PASSKEY_USER_HANDLE": str(user_handle)} if user_handle else {}),
+    }
+
+
+def _xml_entry_has_passkey(xml_entry: ET.Element) -> bool:
+    return any(
+        (key.text or "").startswith("KPEX_PASSKEY_")
+        for key in xml_entry.findall("./String/Key")
+    )
+
+
+def remove_passkey_entries_from_keepass_xml(xml_bytes: bytes) -> bytes:
+    """Keep passkey entries out of the legacy importer; import them natively as JSON."""
+    root = ET.fromstring(xml_bytes)
+    for entry in list(root.findall(".//Entry")):
+        if _xml_entry_has_passkey(entry):
+            parent = next((node for node in root.iter() if entry in list(node)), None)
+            if parent is not None:
+                parent.remove(entry)
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
 def export_database(
@@ -517,12 +649,49 @@ def import_with_bitwarden_cli(
         if organization_id:
             import_command.extend(["--organizationid", organization_id])
         import_command.extend(["keepass2xml", "{fifo}"])
-        run_command_with_fifo_input(
-            import_command,
-            verified_xml,
-            run_temp_dir,
-            f"{slugify(db_path.stem)}-keepass.xml",
-        )
+        kp = PyKeePass(str(db_path), password=keepass_password, keyfile=optional_path_value(key_file))
+        passkey_entries = [entry for entry in kp.entries if has_keepass_passkey(entry)]
+        filtered_xml = remove_passkey_entries_from_keepass_xml(verified_xml)
+        if ET.fromstring(filtered_xml).findall(".//Entry"):
+            run_command_with_fifo_input(
+                import_command,
+                filtered_xml,
+                run_temp_dir,
+                f"{slugify(db_path.stem)}-keepass.xml",
+            )
+        if passkey_entries:
+            passkey_export = {
+                "encrypted": False,
+                "folders": [],
+                "items": [
+                    {
+                        "type": 1,
+                        "name": str(entry.title or "KeePassXC passkey"),
+                        "notes": str(entry.notes or "") or None,
+                        "login": {
+                            "username": str(entry.username or ""),
+                            "password": str(entry.password or "") or None,
+                            "uris": [{"match": None, "uri": str(entry.url or "")}]
+                            if entry.url
+                            else [],
+                            "fido2Credentials": [keepass_entry_to_bitwarden_passkey(entry)],
+                        },
+                        "collectionIds": None,
+                    }
+                    for entry in passkey_entries
+                ],
+                "version": 1,
+            }
+            passkey_import_command = [cli, "import"]
+            if organization_id:
+                passkey_import_command.extend(["--organizationid", organization_id])
+            passkey_import_command.extend(["bitwardenjson", "{fifo}"])
+            run_command_with_fifo_input(
+                passkey_import_command,
+                json.dumps(passkey_export, separators=(",", ":")).encode("utf-8"),
+                run_temp_dir,
+                f"{slugify(db_path.stem)}-passkeys.json",
+            )
         subprocess.run([cli, "sync"], check=True, env=os.environ.copy())
     except FileNotFoundError as exc:
         raise SystemExit("keepassxc-cli is required for the supported encrypted import path.") from exc
@@ -1079,6 +1248,16 @@ def backup_vaultwarden_to_keepass(
     if db_path.exists() and not overwrite:
         raise SystemExit(f"{db_path} already exists. Pass --overwrite-backup to replace it.")
 
+    passkeys_by_item: Dict[str, List[Dict[str, str]]] = {}
+    for item in vault_export.get("items", []):
+        login = item.get("login") or {}
+        credentials = login.get("fido2Credentials") or []
+        if credentials:
+            passkeys_by_item[str(item.get("id") or item.get("name") or "")] = [
+                bitwarden_passkey_to_keepass_properties(credential, str(login.get("username") or ""))
+                for credential in credentials
+            ]
+
     db_path.parent.mkdir(parents=True, exist_ok=True)
     db_path.unlink(missing_ok=True)
     key_file = optional_path_value(key_file)
@@ -1095,7 +1274,7 @@ def backup_vaultwarden_to_keepass(
     }
     groups_by_path: Dict[str, Any] = {"": kp.root_group}
 
-    counts = {"logins": 0, "secure_notes": 0, "cards": 0, "identities": 0, "attachments": 0, "skipped": 0}
+    counts = {"logins": 0, "secure_notes": 0, "cards": 0, "identities": 0, "attachments": 0, "passkeys": 0, "skipped": 0}
     for item in vault_export.get("items", []):
         item_type = item.get("type")
         group = ensure_group(kp, groups_by_path, bitwarden_item_group_path(item, folders_by_id, collections_by_id))
@@ -1117,6 +1296,28 @@ def backup_vaultwarden_to_keepass(
             )
             if login.get("totp"):
                 entry.set_custom_property("Bitwarden TOTP", str(login["totp"]))
+            passkey_props = passkeys_by_item.get(str(item.get("id") or item.get("name") or ""), [])
+            for index, properties in enumerate(passkey_props):
+                passkey_entry = entry if index == 0 else kp.add_entry(
+                    group,
+                    f"{name} (passkey {index + 1})",
+                    properties["KPEX_PASSKEY_USERNAME"],
+                    "",
+                    url or "",
+                    "",
+                    force_creation=True,
+                )
+                for key, value in properties.items():
+                    passkey_entry.set_custom_property(
+                        key,
+                        value,
+                        protect=key in {
+                            "KPEX_PASSKEY_CREDENTIAL_ID",
+                            "KPEX_PASSKEY_PRIVATE_KEY_PEM",
+                            "KPEX_PASSKEY_USER_HANDLE",
+                        },
+                    )
+                counts["passkeys"] += 1
             counts["logins"] += 1
         elif item_type == 2:
             entry = kp.add_entry(group, name, "", "", "", bitwarden_item_notes(item), force_creation=True)

@@ -26,7 +26,7 @@ def test_fifo_handoff_blocks_path_traversal() -> None:
                 "import json, pathlib, sys; "
                 "p = pathlib.Path(sys.argv[1]); "
                 "data = p.read_bytes(); "
-                "print(json.dumps({'name': p.name, 'data': data.decode()}))"
+                "print(json.dumps({'name': p.name, 'byte_count': len(data)}))"
             ),
             "{fifo}",
         ]

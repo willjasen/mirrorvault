@@ -4,15 +4,20 @@
 from __future__ import annotations
 
 import json
+import base64
+import hashlib
 import os
 import secrets
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
 from pykeepass import PyKeePass, create_database
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import mirror_keepass_to_vaultwarden as mirror
@@ -83,6 +88,31 @@ def main() -> None:
             "roundtrip fixture",
             force_creation=True,
         )
+        passkey = source_db.add_entry(
+            source_db.root_group,
+            "Synthetic KeePass passkey",
+            "passkey-user",
+            "passkey-associated-secret",
+            "https://example.invalid",
+            "synthetic passkey fixture",
+            force_creation=True,
+        )
+        passkey_private_key = ec.generate_private_key(ec.SECP256R1())
+        passkey_pem = passkey_private_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode("ascii")
+        credential_id = base64.urlsafe_b64encode(secrets.token_bytes(16)).decode("ascii").rstrip("=")
+        bitwarden_credential_id = str(uuid.UUID(bytes=base64.urlsafe_b64decode(credential_id + "==")))
+        user_handle = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
+        passkey.set_custom_property("KPEX_PASSKEY_CREDENTIAL_ID", credential_id, protect=True)
+        passkey.set_custom_property("KPEX_PASSKEY_PRIVATE_KEY_PEM", passkey_pem, protect=True)
+        passkey.set_custom_property("KPEX_PASSKEY_RELYING_PARTY", "example.invalid")
+        passkey.set_custom_property("KPEX_PASSKEY_USERNAME", "passkey-user")
+        passkey.set_custom_property("KPEX_PASSKEY_USER_HANDLE", user_handle, protect=True)
+        passkey.set_custom_property("KPEX_PASSKEY_FLAG_BE", "1")
+        passkey.set_custom_property("KPEX_PASSKEY_FLAG_BS", "1")
         source_db.save()
         source_titles = [entry.title for entry in source_db.entries]
         print(f"KeePass -> Vaultwarden: source entry names {json.dumps(source_titles)}")
@@ -108,6 +138,41 @@ def main() -> None:
             raise AssertionError("KeePass item was not imported intact into Vaultwarden")
         verified_titles = [item.get("name", "(untitled)") for item in verified_items]
         print(f"KeePass -> Vaultwarden: verified Vaultwarden entry names {json.dumps(verified_titles)}")
+        passkey_items = [item for item in imported_items if item.get("name") == "Synthetic KeePass passkey"]
+        if len(passkey_items) != 1:
+            raise AssertionError("KeePass passkey was not imported as exactly one Vaultwarden item")
+        print(f"KeePass -> Vaultwarden: verified native passkey entry names {json.dumps([item.get('name') for item in passkey_items])}")
+        credentials = (passkey_items[0].get("login") or {}).get("fido2Credentials") or []
+        if len(credentials) != 1:
+            raise AssertionError("Vaultwarden item does not contain exactly one native passkey")
+        credential = credentials[0]
+        if (passkey_items[0].get("login") or {}).get("password") != "passkey-associated-secret":
+            raise AssertionError("Passkey item's ordinary login password was not preserved")
+        if passkey_items[0].get("notes") != "synthetic passkey fixture":
+            raise AssertionError("Passkey item's notes were not preserved")
+        for field, expected in (
+            ("credentialId", bitwarden_credential_id),
+            ("rpId", "example.invalid"),
+            ("userHandle", user_handle),
+            ("userName", "passkey-user"),
+        ):
+            if credential.get(field) != expected:
+                raise AssertionError(f"Imported Vaultwarden passkey field mismatch: {field}")
+        imported_key_der = base64.urlsafe_b64decode(
+            credential["keyValue"] + "=" * (-len(credential["keyValue"]) % 4)
+        )
+        imported_private_key = serialization.load_der_private_key(imported_key_der, password=None)
+        if base64.urlsafe_b64encode(uuid.UUID(credential["credentialId"]).bytes).decode("ascii").rstrip("=") != credential_id:
+            raise AssertionError("Bitwarden UUID credential ID does not map to the original KPEX bytes")
+        client_data = json.dumps(
+            {"type": "webauthn.get", "challenge": secrets.token_urlsafe(24), "origin": "https://example.invalid"},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        authenticator_data = hashlib.sha256(b"example.invalid").digest() + bytes([0x1D]) + b"\0\0\0\0"
+        signed_data = authenticator_data + hashlib.sha256(client_data).digest()
+        signature = imported_private_key.sign(signed_data, ec.ECDSA(hashes.SHA256()))
+        passkey_private_key.public_key().verify(signature, signed_data, ec.ECDSA(hashes.SHA256()))
+        print("KeePass -> Vaultwarden: native passkey fields verified and synthetic WebAuthn assertion signature validated")
 
         for populated in (False, True):
             destination = root / ("destination-populated.kdbx" if populated else "destination-empty.kdbx")
@@ -148,10 +213,22 @@ def main() -> None:
             backup_titles = [entry.title for entry in restored.entries]
             if "Synthetic KeePass login" not in backup_titles:
                 raise AssertionError("Vaultwarden item is missing from the KeePass backup")
+            restored_passkeys = [entry for entry in restored.entries if entry.title == "Synthetic KeePass passkey"]
+            if len(restored_passkeys) != 1:
+                raise AssertionError("Vaultwarden passkey was not restored into KeePassXC KPEX fields")
+            properties = mirror._entry_custom_properties(restored_passkeys[0])
+            if properties.get("KPEX_PASSKEY_CREDENTIAL_ID") != credential_id:
+                raise AssertionError("Vaultwarden credential ID was not preserved in KeePassXC")
+            if properties.get("KPEX_PASSKEY_USER_HANDLE") != user_handle:
+                raise AssertionError("Vaultwarden user handle was not preserved in KeePassXC")
+            restored_key = serialization.load_pem_private_key(
+                str(properties["KPEX_PASSKEY_PRIVATE_KEY_PEM"]).encode("utf-8"), password=None
+            )
+            restored_key.public_key().verify(signature, signed_data, ec.ECDSA(hashes.SHA256()))
             print(
                 f"Vaultwarden -> KeePass ({'populated' if populated else 'empty'} destination): "
                 f"backup entry names {json.dumps(backup_titles)}; "
-                f"preserved destination names {json.dumps(preserved_titles)}; "
+                f"preserved destination names {json.dumps(preserved_titles)}; native passkey key verified; "
                 "original bytes unchanged"
             )
 
