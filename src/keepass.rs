@@ -4,6 +4,69 @@ use serde::Serialize;
 use std::fs::File;
 use std::path::Path;
 
+#[derive(Debug, Clone)]
+pub struct PreservedEntry {
+    pub title: String,
+    pub username: String,
+    pub url: String,
+    pub attachments: Vec<(String, Vec<u8>)>,
+    pub history: Option<Vec<u8>>,
+}
+
+pub fn item_match_key(title: &str, username: &str, url: &str) -> String {
+    serde_json::to_string(&vec![title, username, url]).unwrap_or_default()
+}
+
+pub fn collect_preserved_entries(database: &Database) -> Vec<PreservedEntry> {
+    fn visit(group: keepass::db::GroupRef<'_>, entries: &mut Vec<PreservedEntry>) {
+        for entry in group.entries() {
+            let attachments = entry
+                .attachments_named()
+                .map(|(name, attachment)| (name.to_string(), attachment.get().to_vec()))
+                .collect();
+            let history = entry.history.as_ref().and_then(|history| {
+                let versions = history.get_entries();
+                if versions.is_empty() {
+                    return None;
+                }
+                let revisions = versions
+                    .iter()
+                    .map(|old| {
+                        serde_json::json!({
+                            "title": old.get_title(),
+                            "username": old.get_username(),
+                            "url": old.get_url(),
+                            "notes": old.fields.get(fields::NOTES),
+                            "password": old.get_password(),
+                            "last_modified": old.times.last_modification.map(|v| v.to_string()),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Some(
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "title": entry.get_title(),
+                        "history": revisions,
+                    }))
+                    .unwrap_or_default(),
+                )
+            });
+            entries.push(PreservedEntry {
+                title: entry.get_title().unwrap_or("(untitled)").to_string(),
+                username: entry.get_username().unwrap_or("").to_string(),
+                url: entry.get_url().unwrap_or("").to_string(),
+                attachments,
+                history,
+            });
+        }
+        for child in group.groups() {
+            visit(child, entries);
+        }
+    }
+    let mut entries = Vec::new();
+    visit(database.root(), &mut entries);
+    entries
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Summary {
     pub count: usize,
@@ -134,5 +197,40 @@ mod tests {
             entry.set_unprotected(fields::USERNAME, "synthetic-user");
         });
         assert_eq!(count_passkeys(&database), 0);
+    }
+
+    #[test]
+    fn exact_match_key_uses_title_username_and_url() {
+        assert_eq!(
+            item_match_key("Login", "person", "https://example.test"),
+            r#"["Login","person","https://example.test"]"#
+        );
+        assert_ne!(
+            item_match_key("Login", "person", ""),
+            item_match_key("Login", "person", "https://example.test")
+        );
+    }
+
+    #[test]
+    fn collects_attachment_and_history_for_synthetic_entry() {
+        let mut database = keepass::Database::new();
+        database.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Synthetic login");
+            entry.set_unprotected(fields::USERNAME, "synthetic-user");
+            entry.set_unprotected(fields::URL, "https://example.test");
+            entry.set_protected(fields::PASSWORD, "synthetic-password");
+            entry.add_attachment(
+                "fixture.txt",
+                keepass::db::Value::unprotected(b"synthetic bytes".to_vec()),
+            );
+            entry.history.get_or_insert_default();
+        });
+
+        let entries = collect_preserved_entries(&database);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "Synthetic login");
+        assert_eq!(entries[0].attachments.len(), 1);
+        assert_eq!(entries[0].attachments[0].0, "fixture.txt");
+        assert_eq!(entries[0].attachments[0].1, b"synthetic bytes");
     }
 }
