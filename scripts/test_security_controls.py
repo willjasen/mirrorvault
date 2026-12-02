@@ -49,6 +49,19 @@ def test_fifo_handoff_blocks_path_traversal() -> None:
             raise AssertionError("named pipe handoff was not cleaned up")
 
 
+def test_attachment_names_and_duplicate_detection() -> None:
+    names = {"Archive Notes 2026.txt", "Résumé_日本語.pdf"}
+    if mirror.safe_handoff_name("Archive Notes 2026.txt") != "Archive Notes 2026.txt":
+        raise AssertionError("space-containing attachment name was changed")
+    if mirror.safe_handoff_name("Résumé_日本語.pdf") != "Résumé_日本語.pdf":
+        raise AssertionError("Unicode attachment name was changed")
+    if not mirror.attachment_name_exists("Archive Notes 2026.txt", names):
+        raise AssertionError("existing attachment name was not recognized")
+    names.add("new.bin")
+    if not mirror.attachment_name_exists("new.bin", names):
+        raise AssertionError("uploaded attachment name was not recorded")
+
+
 def test_https_validation() -> None:
     for url in ("http://vault.example.test", "vault.example.test", "file:///tmp/vault"):
         try:
@@ -135,6 +148,7 @@ def test_attachment_dry_run_is_rejected() -> None:
 
 def main() -> None:
     test_fifo_handoff_blocks_path_traversal()
+    test_attachment_names_and_duplicate_detection()
     test_https_validation()
     test_config_permissions()
     test_bitwarden_server_must_match()

@@ -404,6 +404,10 @@ fn validate_source_cardinality(sources: &[SourceDatabase], operation: &str) -> R
     Ok(())
 }
 
+fn attachment_name_exists(name: &str, existing_names: &std::collections::HashSet<String>) -> bool {
+    existing_names.contains(name)
+}
+
 fn attach_preserved_data(
     source: &SourceDatabase,
     url: &str,
@@ -502,6 +506,7 @@ fn attach_preserved_data(
             .filter_map(|attachment| attachment.get("fileName").and_then(|v| v.as_str()))
             .map(str::to_string)
             .collect();
+        let mut uploaded_names = existing_names.clone();
 
         let mut uploads = entry.attachments;
         if let Some(history) = entry.history {
@@ -510,7 +515,7 @@ fn attach_preserved_data(
         }
 
         for (name, bytes) in uploads {
-            if existing_names.contains(&name) {
+            if attachment_name_exists(&name, &uploaded_names) {
                 skipped += 1;
                 continue;
             }
@@ -532,7 +537,8 @@ fn attach_preserved_data(
                 "--itemid".to_string(),
                 item_id.to_string(),
             ];
-            security::run_with_fifo(&command, &plaintext, staging.path(), "attachment")?;
+            security::run_with_fifo(&command, &plaintext, staging.path(), &name)?;
+            uploaded_names.insert(name);
             uploaded += 1;
         }
     }
@@ -968,6 +974,21 @@ mod tests {
 
     fn default_cli() -> Cli {
         Cli::try_parse_from(["mirrorvault"]).unwrap()
+    }
+
+    #[test]
+    fn attachment_duplicate_detection_preserves_names_and_skips_uploaded_names() {
+        let existing = std::collections::HashSet::from([
+            "Archive Notes 2026.txt".to_string(),
+            "Résumé_日本語.pdf".to_string(),
+        ]);
+        assert!(attachment_name_exists("Archive Notes 2026.txt", &existing));
+        assert!(attachment_name_exists("Résumé_日本語.pdf", &existing));
+
+        let mut uploaded = existing.clone();
+        assert!(!attachment_name_exists("new.bin", &uploaded));
+        uploaded.insert("new.bin".to_string());
+        assert!(attachment_name_exists("new.bin", &uploaded));
     }
 
     #[test]
