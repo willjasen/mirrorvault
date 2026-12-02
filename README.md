@@ -160,9 +160,10 @@ python -m pip install -r requirements.txt
 install -m 600 sample.config.json config.json
 ```
 
-Also install the command-line tools used by the workflows: `age` with
-`age-keygen -pq` support and `bw`. The legacy Python workflow additionally
-requires `keepassxc-cli` and `openssl`; the Rust CLI does not require either.
+Also install `bw`. The Rust CLI performs post-quantum age encryption natively
+and does not require `age`, `age-keygen`, `keepassxc-cli`, or `openssl`. The
+legacy Python workflow additionally requires `age` with `age-keygen -pq`
+support, `keepassxc-cli`, and `openssl`.
 
 Then fill in your `config.json` values or pass CLI flags directly. Shared
 Vaultwarden settings live under `global`; each entry in `keepass_databases`
@@ -196,8 +197,8 @@ Vaultwarden JSON exports, downloaded Vaultwarden attachments, KeePass validation
 JSON, KeePass XML exports, KeePass attachments, and generated history archives
 are staged in `temp/` as `.age` files.
 
-For every run, the script generates a fresh post-quantum age identity with
-`age-keygen -pq`. The private identity is kept in memory only and is discarded
+For every run, a fresh post-quantum age identity is generated (natively in Rust;
+the legacy Python script uses `age-keygen -pq`). The private identity is kept in memory only and is discarded
 when the run exits. Temporary sensitive payloads are encrypted and signed before
 being written under `temp/`.
 
