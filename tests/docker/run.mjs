@@ -9,6 +9,7 @@ import selfsigned from "/usr/local/lib/node_modules/selfsigned/index.js";
 const url = "https://localhost:8443";
 let proxy;
 let activeChild;
+const proxySockets = new Set();
 
 async function command(program, args, env = process.env, test = false) {
   return await new Promise((resolve, reject) => {
@@ -70,7 +71,7 @@ async function setupTLS() {
   proxy = https.createServer({ key: privateKey, cert: certificate }, (req, res) => {
     const upstream = http.request({
       hostname: "127.0.0.1", port: 8080, path: req.url,
-      method: req.method, headers: req.headers,
+      method: req.method, headers: req.headers, agent: false,
     }, (response) => {
       res.writeHead(response.statusCode, response.headers);
       response.pipe(res);
@@ -82,11 +83,25 @@ async function setupTLS() {
     req.on("aborted", () => upstream.destroy());
     req.pipe(upstream);
   });
+  proxy.on("connection", (socket) => {
+    proxySockets.add(socket);
+    socket.once("close", () => proxySockets.delete(socket));
+  });
   await new Promise((resolve, reject) => {
     proxy.once("error", reject);
     proxy.listen(8443, "127.0.0.1", resolve);
   });
   return certificate;
+}
+
+async function closeProxy() {
+  if (!proxy?.listening) return;
+  const server = proxy;
+  const closed = new Promise((resolve) => server.close(resolve));
+  server.closeAllConnections();
+  for (const socket of proxySockets) socket.destroy();
+  await closed;
+  proxy = undefined;
 }
 
 async function register(certificate, email, password) {
@@ -144,8 +159,8 @@ async function main() {
   };
   delete testEnv.BW_PASSWORD;
   await command("live-round-trip", ["--ignored", "--exact",
-    "rust_live_round_trip_import_and_preserve_destinations"], testEnv, true);
-  console.log("PASS: KeePass import, attachment-upload refusal, reverse attachment recovery/backups, unchanged destinations, and passkey checks.");
+    "rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed_attachments"], testEnv, true);
+  console.log("PASS: login/folder import, dry-run summaries, fail-closed attachment upload, reverse attachment recovery/backups, destination preservation, and passkey checks.");
 }
 
 for (const signal of ["SIGTERM", "SIGINT"]) {
@@ -163,6 +178,5 @@ try {
   console.error(`Docker roundtrip failed: ${error.message}`);
   process.exitCode = 1;
 } finally {
-  proxy?.closeAllConnections();
-  proxy?.close();
+  await closeProxy();
 }
