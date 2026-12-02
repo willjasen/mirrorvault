@@ -1,5 +1,9 @@
 #![cfg(unix)]
 
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use keepass::{Database, DatabaseKey, db::fields};
 use serde_json::Value;
 use std::fs::{self, File};
@@ -11,6 +15,7 @@ const BACKUP_PASSWORD: &str = "synthetic-live-roundtrip-backup-password";
 const TITLE: &str = "Synthetic Rust live round-trip";
 const USERNAME: &str = "synthetic-rust-user";
 const ATTACHMENT: &[u8] = b"Synthetic Rust live attachment";
+const FIXTURE_KEY_VALUE: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgmr4GQQjerojFuf0ZouOuUllMvAwxZSZAfB6gwDYcLiehRANCAAT0WR5zVSp6ieusvjkLkzaGc7fjGBmwpiuLPxR_d-ZjqMI9L2DKh-takp6wGt2x0n4jzr1KA352NZg0vjZX9CHh";
 
 fn require(url: &str) {
     let parsed = url::Url::parse(url).unwrap();
@@ -60,6 +65,18 @@ fn bw_json(bw: &str, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+fn fixture_private_key_pem() -> String {
+    let der = URL_SAFE_NO_PAD.decode(FIXTURE_KEY_VALUE).unwrap();
+    let encoded = STANDARD.encode(der);
+    let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+    for chunk in encoded.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).unwrap());
+        pem.push('\n');
+    }
+    pem.push_str("-----END PRIVATE KEY-----\n");
+    pem
+}
+
 #[test]
 #[ignore = "requires a disposable local HTTPS Vaultwarden instance and unlocked Bitwarden CLI"]
 fn rust_live_round_trip_import_attachment_and_preserve_destinations() {
@@ -103,7 +120,67 @@ fn rust_live_round_trip_import_attachment_and_preserve_destinations() {
     )
     .unwrap();
 
-    let passkey_source = root.path().join("passkey.kdbx");
+    let supported_passkey_source = root.path().join("supported-passkey.kdbx");
+    let mut supported_passkey_database = Database::new();
+    {
+        let mut root = supported_passkey_database.root_mut();
+        let mut entry = root.add_entry();
+        entry.set_unprotected(fields::TITLE, "Synthetic supported passkey");
+        entry.set_unprotected(
+            "KPEX_PASSKEY_CREDENTIAL_ID",
+            "a3e15f8b-27c1-42ae-90cf-a615ad87854f",
+        );
+        entry.set_protected("KPEX_PASSKEY_PRIVATE_KEY_PEM", fixture_private_key_pem());
+        entry.set_unprotected("KPEX_PASSKEY_RELYING_PARTY", "webauthn.io");
+        entry.set_unprotected("KPEX_PASSKEY_USERNAME", "KPXC_BITWARDEN");
+        entry.set_protected(
+            "KPEX_PASSKEY_USER_HANDLE",
+            "aTFtdmFnOHYtS2dxVEJ0by1rSFpLWGg0enlTVC1iUVJReDZ5czJXa3c2aw",
+        );
+    }
+    save_database(&supported_passkey_source, &mut supported_passkey_database);
+    let supported_output = run(
+        &[
+            "--bw-cli",
+            "--config-file",
+            config.to_str().unwrap(),
+            "--db",
+            supported_passkey_source.to_str().unwrap(),
+            "--password",
+            PASSWORD,
+            "--vault-url",
+            &url,
+        ],
+        &bw,
+    );
+    assert!(
+        supported_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&supported_output.stderr)
+    );
+    let supported_items = bw_json(&bw, &["list", "items", "--raw"]);
+    let supported_match = supported_items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| {
+            item.get("name").and_then(Value::as_str) == Some("Synthetic supported passkey")
+        })
+        .expect("native passkey item should be imported");
+    let credentials = supported_match
+        .pointer("/login/fido2Credentials")
+        .and_then(Value::as_array)
+        .expect("native passkey credential should be present");
+    assert_eq!(credentials.len(), 1);
+    assert_eq!(
+        credentials[0]["credentialId"],
+        "a3e15f8b-27c1-42ae-90cf-a615ad87854f"
+    );
+    assert_eq!(credentials[0]["rpId"], "webauthn.io");
+    assert_eq!(credentials[0]["keyAlgorithm"], "ECDSA");
+    assert_eq!(credentials[0]["keyCurve"], "P-256");
+
+    let passkey_source = root.path().join("unsupported-passkey.kdbx");
     let mut passkey_database = Database::new();
     {
         let mut root = passkey_database.root_mut();
@@ -288,6 +365,35 @@ fn rust_live_round_trip_import_attachment_and_preserve_destinations() {
         assert_eq!(restored_attachments.len(), 1);
         assert_eq!(restored_attachments[0].0, "opaque-synthetic-attachment");
         assert_eq!(restored_attachments[0].1.get(), ATTACHMENT);
+        let passkeys: Vec<_> = root_group
+            .entries()
+            .filter(|entry| entry.get_title() == Some("Synthetic supported passkey"))
+            .collect();
+        assert_eq!(passkeys.len(), 1);
+        assert_eq!(
+            passkeys[0]
+                .fields
+                .get("KPEX_PASSKEY_CREDENTIAL_ID")
+                .map(|value| value.get().to_string())
+                .as_deref(),
+            Some("a3e15f8b-27c1-42ae-90cf-a615ad87854f")
+        );
+        assert_eq!(
+            passkeys[0]
+                .fields
+                .get("KPEX_PASSKEY_RELYING_PARTY")
+                .map(|value| value.get().to_string())
+                .as_deref(),
+            Some("webauthn.io")
+        );
+        assert_eq!(
+            passkeys[0]
+                .fields
+                .get("KPEX_PASSKEY_KEY_ALGORITHM")
+                .map(|value| value.get().to_string())
+                .as_deref(),
+            Some("ECDSA")
+        );
         assert!(fs::read_dir(&temp).unwrap().next().is_none());
     }
 }
