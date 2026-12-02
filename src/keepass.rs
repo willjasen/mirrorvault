@@ -1,4 +1,8 @@
 use anyhow::{Context, Result, bail};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
+};
 use keepass::{
     Database, DatabaseKey,
     db::{Value as KeePassValue, fields},
@@ -93,6 +97,7 @@ pub struct VaultwardenSummary {
     pub folders: usize,
     pub collections: usize,
     pub items: usize,
+    pub with_passkeys: usize,
     pub items_with_attachments: usize,
     pub attachments: usize,
     pub counts: BTreeMap<String, usize>,
@@ -147,6 +152,138 @@ pub fn count_passkeys(database: &Database) -> usize {
         }
     });
     count
+}
+
+pub fn count_entries(database: &Database) -> usize {
+    let mut count = 0;
+    walk_entries(database.root(), &mut |_| count += 1);
+    count
+}
+
+fn passkey_field(entry: &keepass::db::Entry, name: &str) -> Option<String> {
+    entry.fields.get(name).map(|value| value.get().to_string())
+}
+
+fn is_p256_private_key_pem(pem: &str) -> Result<Vec<u8>> {
+    let pem = pem.trim();
+    if !pem.starts_with("-----BEGIN PRIVATE KEY-----")
+        || !pem.ends_with("-----END PRIVATE KEY-----")
+    {
+        bail!("Unsupported KeePassXC passkey private-key format.");
+    }
+    let der_text = pem
+        .strip_prefix("-----BEGIN PRIVATE KEY-----")
+        .and_then(|text| text.strip_suffix("-----END PRIVATE KEY-----"))
+        .unwrap_or("")
+        .replace(['\r', '\n', ' ', '\t'], "");
+    let der = STANDARD
+        .decode(der_text)
+        .context("Unsupported KeePassXC passkey: private-key PEM is malformed.")?;
+    const P256_OID: [u8; 10] = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    if !der.windows(P256_OID.len()).any(|window| window == P256_OID) {
+        bail!("Unsupported KeePassXC passkey algorithm; only P-256 ECDSA is supported.");
+    }
+    Ok(der)
+}
+
+fn private_key_pem_to_key_value(pem: &str) -> Result<String> {
+    let der = is_p256_private_key_pem(pem)?;
+    Ok(URL_SAFE_NO_PAD.encode(der))
+}
+
+fn key_value_to_private_key_pem(key_value: &str) -> Result<String> {
+    let der = URL_SAFE_NO_PAD
+        .decode(key_value)
+        .or_else(|_| URL_SAFE.decode(key_value))
+        .or_else(|_| STANDARD.decode(key_value))
+        .context("Unsupported Vaultwarden passkey: keyValue is not valid base64 DER.")?;
+    const P256_OID: [u8; 10] = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    if !der.windows(P256_OID.len()).any(|window| window == P256_OID) {
+        bail!("Unsupported Vaultwarden passkey algorithm; only P-256 ECDSA is supported.");
+    }
+    let encoded = STANDARD.encode(der);
+    let mut lines = String::from("-----BEGIN PRIVATE KEY-----\n");
+    for chunk in encoded.as_bytes().chunks(64) {
+        lines.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+        lines.push('\n');
+    }
+    lines.push_str("-----END PRIVATE KEY-----\n");
+    Ok(lines)
+}
+
+pub fn build_vaultwarden_passkey_import(database: &Database) -> Result<Vec<u8>> {
+    let mut items = Vec::new();
+    let mut passkey_build_error: Option<anyhow::Error> = None;
+    walk_entries(database.root(), &mut |entry| {
+        let has_passkey = entry
+            .fields
+            .keys()
+            .any(|name| name.starts_with("KPEX_PASSKEY_"));
+        if !has_passkey {
+            return;
+        }
+        let credential_id = passkey_field(&*entry, "KPEX_PASSKEY_CREDENTIAL_ID");
+        let private_key = passkey_field(&*entry, "KPEX_PASSKEY_PRIVATE_KEY_PEM");
+        let relying_party = passkey_field(&*entry, "KPEX_PASSKEY_RELYING_PARTY");
+        let username = passkey_field(&*entry, "KPEX_PASSKEY_USERNAME")
+            .or_else(|| entry.get_username().map(str::to_string));
+        let user_handle = passkey_field(&*entry, "KPEX_PASSKEY_USER_HANDLE");
+        let url = entry.get_url().unwrap_or("").to_string();
+        let title = entry.get_title().unwrap_or("(untitled)").to_string();
+        if let (Some(credential_id), Some(private_key), Some(relying_party), Some(username)) =
+            (credential_id, private_key, relying_party, username)
+        {
+            match private_key_pem_to_key_value(&private_key) {
+                Ok(key_value) => items.push(serde_json::json!({
+                    "name": title,
+                    "type": 1,
+                    "reprompt": 0,
+                    "notes": null,
+                    "favorite": false,
+                    "login": {
+                        "uris": [{"match": null, "uri": url}],
+                        "username": username,
+                        "password": null,
+                        "totp": null,
+                        "fido2Credentials": [{
+                            "credentialId": credential_id,
+                            "keyType": "public-key",
+                            "keyAlgorithm": "ECDSA",
+                            "keyCurve": "P-256",
+                            "keyValue": key_value,
+                            "rpId": relying_party,
+                            "userHandle": user_handle,
+                            "userName": username,
+                            "counter": "0",
+                            "rpName": relying_party,
+                            "userDisplayName": username,
+                            "discoverable": "true",
+                            "creationDate": chrono::Utc::now().to_rfc3339()
+                        }]
+                    },
+                    "folderId": null,
+                    "organizationId": null,
+                    "collectionIds": null
+                })),
+                Err(error) => passkey_build_error = Some(error),
+            }
+        } else {
+            passkey_build_error = Some(anyhow::anyhow!(
+                "Unsupported incomplete KeePassXC passkey; credential ID, private key, relying-party ID, and username are required."
+            ));
+        }
+    });
+    if let Some(error) = passkey_build_error {
+        return Err(error);
+    }
+    if items.is_empty() {
+        bail!("No supported KeePassXC passkeys were found.");
+    }
+    Ok(serde_json::to_vec(&serde_json::json!({
+        "encrypted": false,
+        "folders": [],
+        "items": items
+    }))?)
 }
 
 pub fn summarize_database(
@@ -240,6 +377,7 @@ pub fn summarize_vaultwarden_export(vault_export: &Value) -> VaultwardenSummary 
     let mut counts = BTreeMap::new();
     let mut items_with_attachments = 0;
     let mut attachments = 0;
+    let mut with_passkeys = 0;
     for item in &items {
         let type_name = match item.get("type").and_then(Value::as_i64) {
             Some(1) => "logins",
@@ -255,11 +393,19 @@ pub fn summarize_vaultwarden_export(vault_export: &Value) -> VaultwardenSummary 
             items_with_attachments += 1;
             attachments += list.len();
         }
+        if item
+            .pointer("/login/fido2Credentials")
+            .and_then(Value::as_array)
+            .is_some_and(|list| !list.is_empty())
+        {
+            with_passkeys += 1;
+        }
     }
     VaultwardenSummary {
         folders,
         collections,
         items: items.len(),
+        with_passkeys,
         items_with_attachments,
         attachments,
         counts,
@@ -422,6 +568,7 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
     let mut counts = BTreeMap::new();
     for name in [
         "logins",
+        "passkeys",
         "secure_notes",
         "cards",
         "identities",
@@ -470,6 +617,94 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
                 });
                 if let Some(totp) = login.get("totp").and_then(Value::as_str) {
                     entry.edit(|entry| entry.set_unprotected("Bitwarden TOTP", totp));
+                }
+                if let Some(credentials) = login.get("fido2Credentials").and_then(Value::as_array) {
+                    for credential in credentials {
+                        let credential_id = credential
+                            .get("credentialId")
+                            .and_then(Value::as_str)
+                            .context("Unsupported Vaultwarden passkey: credentialId is missing.")?;
+                        let key_type = credential
+                            .get("keyType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let key_algorithm = credential
+                            .get("keyAlgorithm")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let key_curve = credential
+                            .get("keyCurve")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let key_value = credential
+                            .get("keyValue")
+                            .and_then(Value::as_str)
+                            .context("Unsupported Vaultwarden passkey: keyValue is missing.")?;
+                        let rp_id = credential
+                            .get("rpId")
+                            .and_then(Value::as_str)
+                            .context("Unsupported Vaultwarden passkey: rpId is missing.")?;
+                        let user_handle = credential.get("userHandle").and_then(Value::as_str);
+                        let user_name = credential
+                            .get("userName")
+                            .and_then(Value::as_str)
+                            .or_else(|| Some(username));
+                        let rp_name = credential.get("rpName").and_then(Value::as_str);
+                        let user_display_name =
+                            credential.get("userDisplayName").and_then(Value::as_str);
+                        let counter = credential
+                            .get("counter")
+                            .and_then(Value::as_str)
+                            .unwrap_or("0");
+                        let discoverable = credential
+                            .get("discoverable")
+                            .and_then(Value::as_str)
+                            .unwrap_or("false");
+                        let creation_date = credential
+                            .get("creationDate")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if key_type != "public-key"
+                            || key_algorithm != "ECDSA"
+                            || key_curve != "P-256"
+                        {
+                            bail!(
+                                "Unsupported Vaultwarden passkey algorithm; only public-key ECDSA P-256 is supported."
+                            );
+                        }
+                        let private_key = key_value_to_private_key_pem(key_value)?;
+                        entry.edit(|entry| {
+                            entry.set_unprotected("KPEX_PASSKEY_CREDENTIAL_ID", credential_id);
+                            entry.set_unprotected("KPEX_PASSKEY_RELYING_PARTY", rp_id);
+                            if let Some(user_name) = user_name {
+                                entry.set_unprotected("KPEX_PASSKEY_USERNAME", user_name);
+                            }
+                            if let Some(user_handle) = user_handle {
+                                entry.set_protected("KPEX_PASSKEY_USER_HANDLE", user_handle);
+                            }
+                            entry.set_protected("KPEX_PASSKEY_PRIVATE_KEY_PEM", private_key);
+                            entry.set_unprotected("KPEX_PASSKEY_KEY_TYPE", key_type);
+                            entry.set_unprotected("KPEX_PASSKEY_KEY_ALGORITHM", key_algorithm);
+                            entry.set_unprotected("KPEX_PASSKEY_KEY_CURVE", key_curve);
+                            entry.set_unprotected("KPEX_PASSKEY_COUNTER", counter);
+                            entry.set_unprotected("KPEX_PASSKEY_DISCOVERABLE", discoverable);
+                            if !creation_date.is_empty() {
+                                entry.set_unprotected("KPEX_PASSKEY_CREATION_DATE", creation_date);
+                            }
+                            if let Some(rp_name) = rp_name {
+                                entry.set_unprotected("KPEX_PASSKEY_RP_NAME", rp_name);
+                            }
+                            if let Some(user_display_name) = user_display_name {
+                                entry.set_unprotected(
+                                    "KPEX_PASSKEY_USER_DISPLAY_NAME",
+                                    user_display_name,
+                                );
+                            }
+                            entry.set_unprotected("KPEX_PASSKEY_FLAG_BE", "1");
+                            entry.set_unprotected("KPEX_PASSKEY_FLAG_BS", "1");
+                        });
+                        *counts.get_mut("passkeys").unwrap() += 1;
+                    }
                 }
                 *counts.get_mut("logins").unwrap() += 1;
                 entry_added = true;
@@ -548,13 +783,17 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
                     .get("id")
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty())
-                    .context("Attachment metadata is missing: attachment identifier is unavailable.")?;
+                    .context(
+                        "Attachment metadata is missing: attachment identifier is unavailable.",
+                    )?;
                 let filename = attachment
                     .get("fileName")
                     .and_then(Value::as_str)
                     .or_else(|| attachment.get("name").and_then(Value::as_str))
                     .filter(|name| !name.is_empty())
-                    .context("Attachment metadata is missing: attachment filename is unavailable.")?;
+                    .context(
+                        "Attachment metadata is missing: attachment filename is unavailable.",
+                    )?;
                 if let Some((name, data)) = attachments.get(id) {
                     entry.add_attachment(
                         if name.is_empty() { filename } else { name },

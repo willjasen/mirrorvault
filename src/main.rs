@@ -260,21 +260,66 @@ fn import_with_bw(
     temp_dir: &Path,
     key_dir: &Path,
 ) -> Result<Option<String>> {
-    require_no_passkeys(&source.path, &source.password, source.key_file.as_deref())?;
+    let database =
+        keepass::open_database(&source.path, &source.password, source.key_file.as_deref())?;
+    let passkey_count = keepass::count_passkeys(&database);
+    if passkey_count > 0 && passkey_count != keepass::count_entries(&database) {
+        bail!(
+            "KeePassXC passkey import stopped: mixed databases containing both passkeys and ordinary entries are not supported by the native passkey route. No Vaultwarden changes were made."
+        );
+    }
+    let passkey_json = if passkey_count > 0 {
+        Some(keepass::build_vaultwarden_passkey_import(&database).map_err(|error| {
+            anyhow::anyhow!(
+                "Import stopped: unsupported or incomplete KeePassXC passkey data; {} No Vaultwarden changes were made.",
+                error
+            )
+        })?)
+    } else {
+        None
+    };
     if !security::command_exists(bw) {
         bail!(
             "Bitwarden CLI not found. Install it, configure the Vaultwarden server, unlock it, then rerun with --bw-cli."
         );
     }
     configure_bw_server(url, bw)?;
-    if !security::command_exists("keepassxc-cli") {
-        bail!("keepassxc-cli is required for the supported encrypted import path.");
-    }
     let org_id = resolve_bw_org_id(
         source.organization_name.as_deref(),
         source.organization_id.as_deref(),
         bw,
     )?;
+    if passkey_count > 0 {
+        let passkey_json = passkey_json.as_deref().expect("passkey JSON was validated");
+        return with_private_staging_dir(temp_dir, |run_dir| {
+            let (identity, recipient) = security::generate_age_identity()?;
+            let import_path = run_dir.join("vaultwarden-passkeys.json.age");
+            security::encrypt_bytes(passkey_json, &import_path, &recipient)?;
+            security::sign_file(&import_path, key_dir)?;
+            let decrypted = security::decrypt_verified_file(&import_path, &identity, key_dir)?;
+            let mut command = vec![bw.to_string(), "import".to_string()];
+            if let Some(org_id) = org_id.as_deref() {
+                command.push("--organizationid".to_string());
+                command.push(org_id.to_string());
+            }
+            command.push("bitwardenjson".to_string());
+            command.push("{fifo}".to_string());
+            security::run_with_fifo(&command, &decrypted, run_dir, "vaultwarden-passkeys.json")?;
+            if !Command::new(bw)
+                .arg("sync")
+                .output()
+                .context("could not run Bitwarden CLI sync")?
+                .status
+                .success()
+            {
+                bail!("Bitwarden CLI sync failed after native passkey import.");
+            }
+            Ok(org_id)
+        });
+    }
+    if !security::command_exists("keepassxc-cli") {
+        bail!("keepassxc-cli is required for the supported encrypted import path.");
+    }
     with_private_staging_dir(temp_dir, |run_dir| {
         let (identity, recipient) = security::generate_age_identity()?;
         let xml_path = run_dir.join("keepass.xml.age");
@@ -588,16 +633,20 @@ fn merge_attachment_metadata(
     for live in live_items {
         if let Some(attachments) = live.get("attachments") {
             let Some(list) = attachments.as_array() else {
-                bail!("Attachment metadata retrieval failed: attachments metadata is not an array.");
+                bail!(
+                    "Attachment metadata retrieval failed: attachments metadata is not an array."
+                );
             };
-            if !list.is_empty()
-                && live.get("id").and_then(|v| v.as_str()).is_none()
-            {
-                bail!("Attachment metadata retrieval failed: an attachment-bearing item has no identifier.");
+            if !list.is_empty() && live.get("id").and_then(|v| v.as_str()).is_none() {
+                bail!(
+                    "Attachment metadata retrieval failed: an attachment-bearing item has no identifier."
+                );
             }
             for attachment in list {
                 if attachment.get("id").and_then(|v| v.as_str()).is_none() {
-                    bail!("Attachment metadata retrieval failed: attachment identifier is missing.");
+                    bail!(
+                        "Attachment metadata retrieval failed: attachment identifier is missing."
+                    );
                 }
                 let filename = attachment
                     .get("fileName")
@@ -614,10 +663,14 @@ fn merge_attachment_metadata(
             let existing = item.get("attachments");
             if let Some(existing) = existing {
                 let Some(list) = existing.as_array() else {
-                    bail!("Attachment metadata retrieval failed: exported attachment metadata is not an array.");
+                    bail!(
+                        "Attachment metadata retrieval failed: exported attachment metadata is not an array."
+                    );
                 };
                 if !list.is_empty() && item.get("id").and_then(|v| v.as_str()).is_none() {
-                    bail!("Attachment metadata retrieval failed: an attachment-bearing exported item has no identifier.");
+                    bail!(
+                        "Attachment metadata retrieval failed: an attachment-bearing exported item has no identifier."
+                    );
                 }
             }
             if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
@@ -627,8 +680,13 @@ fn merge_attachment_metadata(
                     item.as_object_mut()
                         .unwrap()
                         .insert("attachments".to_string(), attachments.clone());
-                } else if existing.and_then(|v| v.as_array()).is_some_and(|list| !list.is_empty()) {
-                    bail!("Attachment metadata retrieval failed: attachment metadata is unavailable for an exported item.");
+                } else if existing
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|list| !list.is_empty())
+                {
+                    bail!(
+                        "Attachment metadata retrieval failed: attachment metadata is unavailable for an exported item."
+                    );
                 }
             }
         }
@@ -715,8 +773,9 @@ fn reverse_backup(
         if !listed.status.success() {
             bail!("Attachment metadata retrieval failed: `bw list items` returned an error.");
         }
-        let live_items = serde_json::from_slice::<Vec<serde_json::Value>>(&listed.stdout)
-            .context("Attachment metadata retrieval failed: `bw list items` returned malformed JSON.")?;
+        let live_items = serde_json::from_slice::<Vec<serde_json::Value>>(&listed.stdout).context(
+            "Attachment metadata retrieval failed: `bw list items` returned malformed JSON.",
+        )?;
         merge_attachment_metadata(&mut vault_export, &live_items)?;
         if resolved_org_id.is_none() {
             if let Some(items) = vault_export.get_mut("items").and_then(|v| v.as_array_mut()) {
@@ -751,7 +810,9 @@ fn reverse_backup(
                             .filter(|id| !id.is_empty())
                             .context("Attachment metadata is missing: attachment identifier is unavailable.")?;
                         if item_id.is_empty() {
-                            bail!("Attachment metadata is missing: item identifier is unavailable.");
+                            bail!(
+                                "Attachment metadata is missing: item identifier is unavailable."
+                            );
                         }
                         let mut command = vec![
                             bw.to_string(),
@@ -857,7 +918,11 @@ fn run() -> Result<()> {
         Mode::KeepassToVaultwarden => "keepass_to_vaultwarden",
         Mode::VaultwardenToKeepass => "vaultwarden_to_keepass",
     };
-    let database_count = if databases.is_empty() { 1 } else { databases.len() };
+    let database_count = if databases.is_empty() {
+        1
+    } else {
+        databases.len()
+    };
     report::run_started(report_mode, cli.dry_run, database_count);
     if mode == Mode::VaultwardenToKeepass {
         let output_dir = backup_output_dir(&cli, globals);

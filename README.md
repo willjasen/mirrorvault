@@ -60,10 +60,10 @@ This builds the Rust CLI/test runner, starts a disposable Vaultwarden instance,
 creates a random test-only account, and configures trusted local HTTPS automatically.
 It checks KeePass-to-Vaultwarden import, passwords, URLs, attachment names/content,
 and Vaultwarden-to-KeePass backups for empty and populated destinations, preserving
-the original files byte-for-byte. It also checks passkey detection and fail-closed
-rejection on both import routes without changing the live vault. **This is not
-passkey transfer or a WebAuthn sign-in test**; bidirectional passkey support is
-tracked in [issue #24](https://github.com/willjasen/mirrorvault/issues/24).
+the original files byte-for-byte. It also checks native P-256/ECDSA passkey transfer
+both ways and fail-closed rejection of unsupported passkey formats without changing
+the source or destination. The passkey mapping and test limitations are documented
+in [docs/passkey-transfer.md](docs/passkey-transfer.md).
 
 The Rust HTTPS client uses the system certificate trust store, including the
 test container's generated certificate; certificate validation is never disabled.
@@ -225,17 +225,12 @@ is staged under `temp/` as signed age-encrypted data, then removed after the run
 The mutation-only `--bw-cli` and `--bw-attachments` workflows cannot be combined
 with `--dry-run`; those combinations stop before importing or uploading data.
 Dry-run summaries include a passkey count. Live KeePass-to-Vaultwarden imports
-stop before staging or contacting the target if a KeePassXC `KPEX_PASSKEY_*`
-credential is present. The KeePass XML importer treats these attributes as
-ordinary fields, which does not create a usable passkey; the project does not
-attempt an unverified conversion. To migrate access safely, keep the source
-KDBX and its passkeys unchanged, create a replacement passkey in Vaultwarden
-through the relying party's supported enrollment flow, and verify sign-in with
-the replacement before removing the old credential. Do not copy KeePassXC
-private-key fields into custom fields or stage an unencrypted KeePassXC
-`.passkey` export. If the relying party or destination does not support
-replacement passkeys, retain the source KDBX and continue using its passkey
-until a supported transfer path is available.
+use the native Bitwarden JSON passkey format for databases whose entries are all
+supported P-256/ECDSA passkeys. Vaultwarden-to-KeePass backups map native
+`login.fido2Credentials` records into protected KeePassXC `KPEX_PASSKEY_*`
+attributes. Unsupported algorithms or incomplete credentials stop before target
+changes or destination writes. Mixed databases containing both passkey and
+ordinary entries are explicitly rejected rather than partially migrated.
 
 Script and test indexes are in [scripts/README.md](scripts/README.md) and
 [scripts/tests/README.md](scripts/tests/README.md).
