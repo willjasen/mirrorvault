@@ -2,8 +2,7 @@
 
 > Historical migration record. The original Python implementation has been
 > removed. Use the Rust CLI instructions in the repository README for current
-> operations; the historical attachment-upload procedure below is not supported
-> by the Rust CLI.
+> operations. The current attachment/history workflow is documented below.
 
 This document records the migration of the `nerdhirn.kdbx` KeePass database into
 the Vaultwarden organization named `nerdhirn`.
@@ -117,6 +116,16 @@ scripts/mirror_keepass_to_vaultwarden \
   --bw-cli
 ```
 
+After the item import succeeds, run the separate attachment/history pass with
+the same database and organization settings:
+
+```bash
+scripts/mirror_keepass_to_vaultwarden \
+  --config-file config.json.age \
+  --db ./nerdhirn.kdbx \
+  --bw-attachments
+```
+
 The CLI performs this transformation:
 
 ```text
@@ -131,11 +140,18 @@ permission-restricted named pipes, whose contents are never stored on disk.
 
 The standard KeePass XML importer imported current item fields but did not
 preserve KeePass revisions or binary attachments. The historical Python
-prototype included a second pass for both, but its attachment upload was
-ultimately disabled because the Bitwarden CLI derives uploaded filenames from
-the FIFO path. The current Rust implementation fails closed instead of uploading
-with a misleading filename. Reverse Vaultwarden-to-KeePass attachment recovery
-is supported; forward attachment/history upload remains outstanding.
+prototype included a second pass for both. The Rust workflow now performs that
+separate pass with `--bw-attachments` after `--bw-cli`. Original attachment
+filenames are sent as in-memory metadata through the Bitwarden CLI local API;
+payloads are staged only as signed age ciphertext in opaque, private paths.
+History is serialized as a per-item `keepass-history-N.json` attachment,
+including complete serialized KeePass revision entries.
+
+The attachment pass rejects missing or ambiguous item matches before uploads
+and verifies the returned filename metadata. It requires an unlocked Bitwarden
+CLI session and a compatible CLI with local `bw serve` Unix-socket support.
+Vaultwarden does not render KeePass revisions in its native History panel.
+Retain the original encrypted `.kdbx` as the authoritative source archive.
 
 Vaultwarden does not render KeePass revisions in its native History panel.
 Retain the original `.kdbx` as the authoritative source archive.
@@ -182,5 +198,5 @@ The final verification found:
     --bw-cli
   ```
 
-  The personal `willjasen.kdbx` import produced 1,598 items. Forward attachment
-  and history synchronization is not currently supported.
+  The personal import uses the same separate `--bw-attachments` pass for binary
+  attachments and KeePass history.

@@ -14,8 +14,7 @@ const testProgress = new Map([
   ["supported-passkey", "Importing and checking a supported passkey."],
   ["unsupported-passkey", "Checking unsupported passkey rejection and destination preservation."],
   ["import", "Importing KeePass entries into Vaultwarden."],
-  ["attachment-refusal", "Checking attachment-upload refusal and destination preservation."],
-  ["attachment-recovery", "Uploading and checking a synthetic attachment."],
+  ["attachment-recovery", "Checking preserved attachment names, contents, and KeePass history."],
   ["reverse-empty", "Checking reverse backup with an empty destination."],
   ["reverse-populated", "Checking reverse backup with a populated destination."],
 ]);
@@ -192,8 +191,8 @@ async function main() {
   };
   delete testEnv.BW_PASSWORD;
   await command("live-round-trip", ["--ignored", "--exact", "--nocapture",
-    "rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed_attachments"], testEnv, true);
-  console.log("PASS: login/folder import, dry-run summaries, fail-closed attachment upload, reverse attachment recovery/backups, destination preservation, and passkey checks.");
+    "rust_live_round_trip_preserves_attachments_history_and_destinations"], testEnv, true);
+  console.log("PASS: login/folder import, attachment and history preservation, reverse attachment recovery/backups, destination preservation, and passkey checks.");
 }
 
 for (const signal of ["SIGTERM", "SIGINT"]) {
