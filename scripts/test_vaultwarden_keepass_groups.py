@@ -127,7 +127,7 @@ def main() -> None:
 
         manifest: list[dict[str, str]] = []
         with patch.object(mirror, "encrypt_command_output", fake_encrypt_command_output):
-            with patch.object(mirror, "decrypt_age_file", lambda path, identity: b"server attachment"):
+            with patch.object(mirror, "read_secure_temp_artifact", lambda **kwargs: b"server attachment"):
                 with patch.object(mirror, "sign_and_verify_temp_artifact", lambda **kwargs: None):
                     staged_path = mirror.download_vaultwarden_attachment(
                         {"id": "attachment-1", "fileName": "Sensitive Screenshot Name.png"},
@@ -149,9 +149,7 @@ def main() -> None:
         def fake_attachment_downloader(attachment: dict, item: dict) -> bytes:
             if attachment["id"] != "attachment-1" or item["id"] != "server-item":
                 raise AssertionError("unexpected attachment download request")
-            attachment_path = Path(temp_dir) / "server.txt"
-            attachment_path.write_bytes(b"server attachment")
-            return attachment_path
+            return b"server attachment"
 
         mirror.backup_vaultwarden_to_keepass(
             vault_export,

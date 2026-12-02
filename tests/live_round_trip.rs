@@ -33,10 +33,17 @@ fn run(args: &[&str], bw: &str) -> Output {
         .unwrap_or_else(|_| env!("CARGO_BIN_EXE_mirrorvault").to_string());
     let mut command = Command::new(binary);
     command.args(args).env("BW_CLI", bw);
+    command.env("MIRRORVAULT_CONFIG_IDENTITY", test_config_identity());
     if let Ok(session) = std::env::var("BW_SESSION") {
         command.env("BW_SESSION", session);
     }
+
     command.output().unwrap()
+}
+
+fn test_config_identity() -> &'static str {
+    static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    IDENTITY.get_or_init(|| mirrorvault::security::generate_age_identity().unwrap().0)
 }
 
 fn save_database(path: &Path, database: &mut Database) {
@@ -104,10 +111,10 @@ fn rust_live_round_trip_import_attachment_and_preserve_destinations() {
 
     let temp = root.path().join("temp");
     let keys = root.path().join("keys");
-    let config = root.path().join("config.json");
-    fs::write(
+    let config = root.path().join("config.json.age");
+    mirrorvault::config::save_config(
         &config,
-        serde_json::to_vec(&serde_json::json!({
+        &serde_json::to_vec(&serde_json::json!({
             "global": {
                 "mode": "keepass_to_vaultwarden",
                 "vaultwarden_url": url,
@@ -117,6 +124,7 @@ fn rust_live_round_trip_import_attachment_and_preserve_destinations() {
             }
         }))
         .unwrap(),
+        test_config_identity(),
     )
     .unwrap();
 

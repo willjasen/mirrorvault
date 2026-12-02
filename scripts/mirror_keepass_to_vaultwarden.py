@@ -16,11 +16,14 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+import ctypes
+from functools import cache
 from datetime import datetime
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import uuid
@@ -30,16 +33,18 @@ from urllib.parse import urlparse
 
 import requests
 from pykeepass import PyKeePass, create_database
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 
 DEFAULT_OUTPUT_DIR = "exports"
 DEFAULT_BACKUP_PATH = "exports/vaultwarden-backup.kdbx"
-DEFAULT_CONFIG_PATH = "config.json"
+DEFAULT_CONFIG_PATH = "config.json.age"
 DEFAULT_LOG_DIR = "logs"
 DEFAULT_TEMP_DIR = "temp"
 DEFAULT_KEY_DIR = "keys"
-SIGNING_PRIVATE_KEY = "p256-signing-private.pem"
-SIGNING_PUBLIC_KEY = "p256-signing-public.pem"
+SIGNING_PRIVATE_KEY = "p256-signing-private.pem.age"
+SIGNING_PUBLIC_KEY = "p256-signing-public.pem.age"
 
 def export_timestamp() -> str:
     return datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
@@ -56,23 +61,43 @@ def now_iso() -> str:
 class RunLogger:
     def __init__(self, log_dir: Path, timestamp: str) -> None:
         log_dir.mkdir(parents=True, exist_ok=True)
-        self.path = log_dir / f"run-{timestamp}.jsonl"
+        self.path = log_dir / f"run-{uuid.uuid4().hex}.jsonl.age"
+        self.recipient = derive_age_recipient(config_age_identity(create=True))
+        self.records: List[str] = []
 
     def write(self, event: str, **data: Any) -> None:
         record = {"time": now_iso(), "event": event, **data}
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, default=str) + "\n")
+        self.records.append(json.dumps(record, default=str) + "\n")
+        encrypt_bytes("".join(self.records).encode("utf-8"), self.path, self.recipient)
 
 
 def load_config_file(path: str | None = None) -> Dict[str, Any]:
     config_path = Path(path or DEFAULT_CONFIG_PATH)
-    if not config_path.exists():
-        return {}
-    if config_path.is_symlink() or not config_path.is_file():
+    if config_path.suffix != ".age":
+        raise SystemExit("Configuration must be age-encrypted (.age); use --encrypt-config with JSON on stdin.")
+    if config_path.is_symlink() or (config_path.exists() and not config_path.is_file()):
         raise SystemExit("The configuration path must be a regular file, not a symlink.")
+    identity = config_age_identity(create=not config_path.exists())
+    if not config_path.exists():
+        save_config_file(config_path, b"{}", identity)
     config_path.chmod(0o600)
-    with config_path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+    return parse_config_json(decrypt_age_file(config_path, identity))
+
+
+def parse_config_json(data: bytes) -> Dict[str, Any]:
+    document = json.loads(data)
+    if not isinstance(document, dict):
+        raise ValueError("Configuration must be a JSON object.")
+    return document
+
+
+def save_config_file(path: Path, data: bytes, identity: str) -> None:
+    if path.suffix != ".age":
+        raise ValueError("Encrypted configuration must have an .age extension.")
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("The configuration path must be a regular file, not a symlink.")
+    parse_config_json(data)
+    encrypt_bytes(data, path, derive_age_recipient(identity))
 
 
 def config_value(config: Dict[str, Any], *keys: str, default: Any = None) -> Any:
@@ -350,7 +375,7 @@ def export_database(
     output_dir: Path | None = None,
     age_recipient: str | None = None,
     age_identity: str | None = None,
-    signing_keys: Dict[str, Path] | None = None,
+    signing_keys: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     db_name = db_path.stem
     key_file = optional_path_value(key_file)
@@ -370,7 +395,7 @@ def export_database(
         data = json.dumps({"database": db_name, "items": exported_entries}, indent=2, default=str).encode("utf-8")
         if not age_recipient or not age_identity or not signing_keys:
             raise RuntimeError("age identity and signing keys are required for KeePass JSON staging.")
-        out_path = output_dir / f"{slugify(db_name)}-export.json.age"
+        out_path = output_dir / f"{uuid.uuid4().hex}.json.age"
         write_secure_temp_artifact(
             plaintext=data,
             encrypted_path=out_path,
@@ -471,12 +496,11 @@ def import_with_bitwarden_cli(
         )
     configure_bitwarden_server(vaultwarden_url, cli=cli)
 
-    timestamp = export_timestamp()
-    run_temp_dir = temp_dir / f"keepass-import-{slugify(db_path.stem)}-{timestamp}"
-    run_temp_dir.mkdir(parents=True, exist_ok=True)
-    age_material = generate_age_identity()
+    run_temp_dir = temp_dir / uuid.uuid4().hex
+    age_material = generate_transfer_identities()["vaultwarden"]
     signing_keys = ensure_signing_keypair(key_dir)
-    encrypted_xml_path = run_temp_dir / f"{slugify(db_path.stem)}-keepass.xml.age"
+    run_temp_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    encrypted_xml_path = run_temp_dir / f"{uuid.uuid4().hex}.xml.age"
     try:
         export_command = ["keepassxc-cli", "export", "-q"]
         if key_file:
@@ -534,7 +558,7 @@ def import_with_bitwarden_cli(
             "then rerun this command."
         ) from exc
     finally:
-        shutil.rmtree(run_temp_dir, ignore_errors=True)
+        shutil.rmtree(run_temp_dir)
         try:
             temp_dir.rmdir()
         except OSError:
@@ -608,7 +632,10 @@ def run_command_with_fifo_input(
     data: bytes,
     staging_dir: Path,
     display_name: str,
-) -> None:
+    *,
+    stdin_data: bytes | None = None,
+    capture_output: bool = False,
+) -> bytes:
     handoff_dir = staging_dir / uuid.uuid4().hex
     handoff_dir.mkdir(mode=0o700, parents=True)
     fifo_path = handoff_dir / safe_handoff_name(display_name)
@@ -626,12 +653,16 @@ def run_command_with_fifo_input(
     writer = threading.Thread(target=write_fifo, daemon=True)
     writer.start()
     try:
-        subprocess.run(resolved_command, check=True, env=os.environ.copy())
+        result = subprocess.run(
+            resolved_command, check=True, env=os.environ.copy(),
+            input=stdin_data, capture_output=capture_output,
+        )
         writer.join(timeout=30)
         if writer.is_alive():
             raise RuntimeError("CLI did not finish reading the secure handoff stream.")
         if writer_error:
             raise RuntimeError("Could not stream data to the CLI.") from writer_error[0]
+        return result.stdout if capture_output else b""
     finally:
         fifo_path.unlink(missing_ok=True)
         try:
@@ -655,6 +686,10 @@ def generate_age_identity() -> Dict[str, str]:
             "age-keygen must support post-quantum identities via `age-keygen -pq`. "
             "Install or upgrade age before running this script."
         ) from exc
+    return {"identity": identity, "recipient": derive_age_recipient(identity)}
+
+
+def derive_age_recipient(identity: str) -> str:
     recipient = subprocess.run(
         ["age-keygen", "-y", "-"],
         check=True,
@@ -662,81 +697,137 @@ def generate_age_identity() -> Dict[str, str]:
         text=True,
         input=identity,
     ).stdout.strip()
-    return {"identity": identity, "recipient": recipient}
+    if not recipient:
+        raise RuntimeError("age identity has no recipient")
+    return recipient
 
 
-def encrypt_command_output(command: List[str], output_path: Path, recipient: str) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    producer = subprocess.Popen(command, stdout=subprocess.PIPE, env=os.environ.copy())
-    assert producer.stdout is not None
-    consumer = subprocess.Popen(
-        ["age", "--encrypt", "-r", recipient, "-o", str(output_path)],
-        stdin=producer.stdout,
+def config_age_identity(create: bool) -> str:
+    identity = os.environ.get("MIRRORVAULT_CONFIG_IDENTITY")
+    if identity is not None:
+        derive_age_recipient(identity)
+        return identity
+    if sys.platform != "darwin":
+        raise RuntimeError("macOS Keychain is unavailable; supply MIRRORVAULT_CONFIG_IDENTITY in memory.")
+    security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+    pointer = ctypes.c_void_p
+    uint = ctypes.c_uint32
+    security.SecKeychainFindGenericPassword.argtypes = [
+        pointer, uint, ctypes.c_char_p, uint, ctypes.c_char_p,
+        ctypes.POINTER(uint), ctypes.POINTER(pointer), ctypes.POINTER(pointer),
+    ]
+    security.SecKeychainFindGenericPassword.restype = ctypes.c_int32
+    security.SecKeychainAddGenericPassword.argtypes = [
+        pointer, uint, ctypes.c_char_p, uint, ctypes.c_char_p,
+        uint, ctypes.c_char_p, ctypes.POINTER(pointer),
+    ]
+    security.SecKeychainAddGenericPassword.restype = ctypes.c_int32
+    security.SecKeychainItemFreeContent.argtypes = [pointer, pointer]
+    security.SecKeychainItemFreeContent.restype = ctypes.c_int32
+    service, account = b"org.mirrorvault.age", b"config"
+    length, data = uint(), pointer()
+    status = security.SecKeychainFindGenericPassword(
+        None, len(service), service, len(account), account,
+        ctypes.byref(length), ctypes.byref(data), None,
     )
-    producer.stdout.close()
-    consumer_rc = consumer.wait()
-    producer_rc = producer.wait()
-    if producer_rc != 0:
-        raise subprocess.CalledProcessError(producer_rc, command)
-    if consumer_rc != 0:
-        raise subprocess.CalledProcessError(consumer_rc, ["age", "--encrypt", "-o", str(output_path)])
-
-
-def encrypt_bytes(data: bytes, output_path: Path, recipient: str) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["age", "--encrypt", "-r", recipient, "-o", str(output_path)],
-        check=True,
-        input=data,
+    if status == 0:
+        try:
+            identity = ctypes.string_at(data, length.value).decode("utf-8")
+        finally:
+            security.SecKeychainItemFreeContent(None, data)
+        derive_age_recipient(identity)
+        return identity
+    if status != -25300 or not create:
+        raise RuntimeError(f"Could not unlock config identity in macOS Keychain (status {status}).")
+    identity = generate_age_identity()["identity"]
+    encoded = identity.encode("utf-8")
+    status = security.SecKeychainAddGenericPassword(
+        None, len(service), service, len(account), account,
+        len(encoded), encoded, None,
     )
+    if status != 0:
+        raise RuntimeError(f"Could not store config identity in macOS Keychain (status {status}).")
+    return identity
 
 
-def ensure_signing_keypair(key_dir: Path) -> Dict[str, Path]:
-    if not shutil.which("openssl"):
-        raise SystemExit("openssl is required for temp data signatures.")
+@cache
+def generate_transfer_identities() -> Dict[str, Dict[str, str]]:
+    return {"keepass": generate_age_identity(), "vaultwarden": generate_age_identity()}
+
+
+def encrypt_command_output(command: List[str], output_path: Path, recipient: str) -> bytes:
+    output = subprocess.run(command, check=True, capture_output=True, env=os.environ.copy())
+    return encrypt_bytes(output.stdout, output_path, recipient)
+
+
+def encrypt_bytes(data: bytes, output_path: Path, recipient: str) -> bytes:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ciphertext = subprocess.run(
+        ["age", "--encrypt", "-r", recipient],
+        check=True, input=data, capture_output=True,
+    ).stdout
+    with tempfile.NamedTemporaryFile(dir=output_path.parent, delete=False) as staging:
+        staging_path = Path(staging.name)
+        try:
+            staging.write(ciphertext)
+            staging.flush()
+            os.fsync(staging.fileno())
+            os.replace(staging_path, output_path)
+        finally:
+            staging_path.unlink(missing_ok=True)
+    return ciphertext
+
+
+def ensure_signing_keypair(key_dir: Path) -> Dict[str, Any]:
     key_dir.mkdir(parents=True, exist_ok=True)
     private_key = key_dir / SIGNING_PRIVATE_KEY
     public_key = key_dir / SIGNING_PUBLIC_KEY
-    if not private_key.exists():
-        subprocess.run(
-            ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(private_key)],
-            check=True,
+    if any((key_dir / name).exists() for name in ("p256-signing-private.pem", "p256-signing-public.pem")):
+        raise RuntimeError("Legacy plaintext signing keys are forbidden; migrate them using an in-memory age pipe.")
+    for path in (private_key, public_key):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise RuntimeError("Signing keys must be regular encrypted files.")
+    create = not private_key.exists() and not public_key.exists()
+    identity = config_age_identity(create=create)
+    if create:
+        private = ec.generate_private_key(ec.SECP256R1())
+        recipient = derive_age_recipient(identity)
+        encrypt_bytes(
+            private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                                  serialization.NoEncryption()),
+            private_key, recipient,
         )
-        private_key.chmod(0o600)
-    if not public_key.exists():
-        subprocess.run(
-            ["openssl", "ec", "-in", str(private_key), "-pubout", "-out", str(public_key)],
-            check=True,
-            capture_output=True,
-            text=True,
+        encrypt_bytes(
+            private.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo),
+            public_key, recipient,
         )
-    return {"private_key": private_key, "public_key": public_key}
+    private = serialization.load_pem_private_key(decrypt_age_file(private_key, identity), password=None)
+    public = serialization.load_pem_public_key(decrypt_age_file(public_key, identity))
+    if not isinstance(private, ec.EllipticCurvePrivateKey) or not isinstance(private.curve, ec.SECP256R1):
+        raise RuntimeError("Signing key must be P-256.")
+    if not isinstance(public, ec.EllipticCurvePublicKey) or private.public_key().public_numbers() != public.public_numbers():
+        raise RuntimeError("Signing private and public keys do not match.")
+    return {"private_key": private, "public_key": public}
 
 
-def sign_file(path: Path, signature_path: Path, private_key: Path) -> None:
+def sign_file(path: Path, signature_path: Path, private_key: ec.EllipticCurvePrivateKey) -> None:
     signature_path.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["openssl", "dgst", "-sha256", "-sign", str(private_key), "-out", str(signature_path), str(path)],
-        check=True,
-    )
+    signature_path.write_bytes(private_key.sign(path.read_bytes(), ec.ECDSA(hashes.SHA256())))
 
 
-def verify_file_signature(path: Path, signature_path: Path, public_key: Path) -> None:
-    subprocess.run(
-        ["openssl", "dgst", "-sha256", "-verify", str(public_key), "-signature", str(signature_path), str(path)],
-        check=True,
-        capture_output=True,
-    )
+def verify_file_signature(path: Path, signature_path: Path, public_key: ec.EllipticCurvePublicKey) -> None:
+    public_key.verify(signature_path.read_bytes(), path.read_bytes(), ec.ECDSA(hashes.SHA256()))
 
 
 def sign_and_verify_temp_artifact(
     *,
     encrypted_path: Path,
-    private_key: Path,
-    public_key: Path,
+    private_key: ec.EllipticCurvePrivateKey,
+    public_key: ec.EllipticCurvePublicKey,
+    ciphertext: bytes,
 ) -> None:
     encrypted_signature = encrypted_path.with_suffix(encrypted_path.suffix + ".sig")
-    sign_file(encrypted_path, encrypted_signature, private_key)
+    encrypted_signature.write_bytes(private_key.sign(ciphertext, ec.ECDSA(hashes.SHA256())))
     verify_file_signature(encrypted_path, encrypted_signature, public_key)
 
 
@@ -755,13 +846,14 @@ def write_secure_temp_artifact(
     plaintext: bytes,
     encrypted_path: Path,
     age_recipient: str,
-    signing_keys: Dict[str, Path],
+    signing_keys: Dict[str, Any],
 ) -> None:
-    encrypt_bytes(plaintext, encrypted_path, age_recipient)
+    ciphertext = encrypt_bytes(plaintext, encrypted_path, age_recipient)
     sign_and_verify_temp_artifact(
         encrypted_path=encrypted_path,
         private_key=signing_keys["private_key"],
         public_key=signing_keys["public_key"],
+        ciphertext=ciphertext,
     )
 
 
@@ -771,27 +863,36 @@ def write_secure_command_output(
     encrypted_path: Path,
     age_recipient: str,
     age_identity: str,
-    signing_keys: Dict[str, Path],
+    signing_keys: Dict[str, Any],
 ) -> bytes:
-    encrypt_command_output(command, encrypted_path, age_recipient)
+    ciphertext = encrypt_command_output(command, encrypted_path, age_recipient)
     sign_and_verify_temp_artifact(
         encrypted_path=encrypted_path,
         private_key=signing_keys["private_key"],
         public_key=signing_keys["public_key"],
+        ciphertext=ciphertext,
     )
-    plaintext = decrypt_age_file(encrypted_path, age_identity)
-    return plaintext
+    return read_secure_temp_artifact(
+        encrypted_path=encrypted_path, age_identity=age_identity, signing_keys=signing_keys,
+    )
 
 
 def read_secure_temp_artifact(
     *,
     encrypted_path: Path,
     age_identity: str,
-    signing_keys: Dict[str, Path],
+    signing_keys: Dict[str, Any],
 ) -> bytes:
     encrypted_signature = encrypted_path.with_suffix(encrypted_path.suffix + ".sig")
-    verify_file_signature(encrypted_path, encrypted_signature, signing_keys["public_key"])
-    return decrypt_age_file(encrypted_path, age_identity)
+    ciphertext = encrypted_path.read_bytes()
+    signing_keys["public_key"].verify(
+        encrypted_signature.read_bytes(), ciphertext, ec.ECDSA(hashes.SHA256()),
+    )
+    with tempfile.TemporaryDirectory(prefix="mirrorvault-") as staging:
+        return run_command_with_fifo_input(
+            ["age", "--decrypt", "-i", "{fifo}"], age_identity.encode("utf-8"),
+            Path(staging), "identity", stdin_data=ciphertext, capture_output=True,
+        )
 
 
 def export_vaultwarden_json(
@@ -801,7 +902,7 @@ def export_vaultwarden_json(
     master_password: str | None = None,
     age_recipient: str | None = None,
     age_identity: str | None = None,
-    signing_keys: Dict[str, Path] | None = None,
+    signing_keys: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """Export Vaultwarden JSON through age-encrypted temp staging."""
     require_unlocked_bitwarden_cli(cli, master_password=master_password)
@@ -1032,7 +1133,7 @@ def download_vaultwarden_attachment(
     output_dir: Path,
     age_recipient: str,
     age_identity: str,
-    signing_keys: Dict[str, Path],
+    signing_keys: Dict[str, Any],
     manifest: List[Dict[str, str]] | None = None,
     organization_id: str | None = None,
 ) -> Path:
@@ -1089,7 +1190,7 @@ def attach_bitwarden_attachments(
     attachment_output_dir: Path | None = None,
     age_recipient: str | None = None,
     age_identity: str | None = None,
-    signing_keys: Dict[str, Path] | None = None,
+    signing_keys: Dict[str, Any] | None = None,
     attachment_manifest: List[Dict[str, str]] | None = None,
 ) -> int:
     attachments = item.get("attachments") or []
@@ -1100,11 +1201,13 @@ def attach_bitwarden_attachments(
             return 0
         if not age_recipient or not age_identity or not signing_keys:
             raise RuntimeError("age recipient, identity, and signing keys are required for attachment staging.")
+        if attachment_output_dir is None:
+            raise RuntimeError("A run-scoped attachment staging directory is required.")
         attachment_downloader = lambda attachment, source_item: download_vaultwarden_attachment(
             attachment,
             source_item,
             cli,
-            attachment_output_dir or Path(tempfile.mkdtemp(prefix="vaultwarden-attachments-")),
+            attachment_output_dir,
             age_recipient,
             age_identity,
             signing_keys,
@@ -1125,8 +1228,13 @@ def attach_bitwarden_attachments(
             raise RuntimeError("Attachment metadata is missing: attachment identifier is unavailable.")
         if not isinstance(filename, str) or not filename:
             raise RuntimeError("Attachment metadata is missing: attachment filename is unavailable.")
-        attachment_path = Path(attachment_downloader(attachment, item))
-        if attachment_path.suffix == ".age":
+        downloaded = attachment_downloader(attachment, item)
+        if isinstance(downloaded, bytes):
+            data = downloaded
+        else:
+            attachment_path = Path(downloaded)
+            if attachment_path.suffix != ".age":
+                raise RuntimeError("Attachment paths must be age-encrypted; return bytes for an in-memory download.")
             if not age_identity or not signing_keys:
                 raise RuntimeError("age identity and signing keys are required to decrypt staged attachments.")
             data = read_secure_temp_artifact(
@@ -1134,8 +1242,6 @@ def attach_bitwarden_attachments(
                 age_identity=age_identity,
                 signing_keys=signing_keys,
             )
-        else:
-            data = attachment_path.read_bytes()
         binary_id = kp.add_binary(data)
         entry.add_attachment(binary_id, str(filename))
         attached += 1
@@ -1154,7 +1260,7 @@ def backup_vaultwarden_to_keepass(
     attachment_output_dir: Path | None = None,
     age_recipient: str | None = None,
     age_identity: str | None = None,
-    signing_keys: Dict[str, Path] | None = None,
+    signing_keys: Dict[str, Any] | None = None,
     attachment_manifest: List[Dict[str, str]] | None = None,
 ) -> Dict[str, Any]:
     if db_path.exists() and not overwrite:
@@ -1281,26 +1387,26 @@ def run_vaultwarden_to_keepass_backup(
     overwrite: bool,
 ) -> Dict[str, Any]:
     timestamp = export_timestamp()
-    run_temp_dir = temp_dir / f"vaultwarden-{slugify(label)}-{timestamp}"
-    run_temp_dir.mkdir(parents=True, exist_ok=True)
+    run_temp_dir = temp_dir / uuid.uuid4().hex
     signing_keys = ensure_signing_keypair(key_dir)
-    age_material = generate_age_identity()
+    age_material = generate_transfer_identities()["keepass"]
+    run_temp_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     age_identity = age_material["identity"]
     age_recipient = str(age_material["recipient"])
-    export_path = run_temp_dir / f"vaultwarden-export-{slugify(label)}-{timestamp}.json.age"
+    export_path = run_temp_dir / f"{uuid.uuid4().hex}.json.age"
     attachment_output_dir = run_temp_dir / "attachments"
     attachment_manifest_path = run_temp_dir / "attachment-manifest.json.age"
     attachment_manifest: List[Dict[str, str]] = []
     final_backup_path = timestamp_path(backup_db, timestamp)
-    temp_backup_path = run_temp_dir / final_backup_path.name
-    configure_bitwarden_server(vaultwarden_url, cli=bw_cli)
-    org_id = resolve_bitwarden_cli_org_id(
-        organization_name,
-        organization_id,
-        cli=bw_cli,
-        master_password=vaultwarden_master_password,
-    )
+    temp_backup_path = run_temp_dir / "backup.kdbx"
     try:
+        configure_bitwarden_server(vaultwarden_url, cli=bw_cli)
+        org_id = resolve_bitwarden_cli_org_id(
+            organization_name,
+            organization_id,
+            cli=bw_cli,
+            master_password=vaultwarden_master_password,
+        )
         vault_export = export_vaultwarden_json(
             export_path,
             organization_id=org_id,
@@ -1352,7 +1458,7 @@ def run_vaultwarden_to_keepass_backup(
         result["database"] = str(final_backup_path)
         return {"export_deleted": True, "backup": result}
     finally:
-        shutil.rmtree(run_temp_dir, ignore_errors=True)
+        shutil.rmtree(run_temp_dir)
         try:
             temp_dir.rmdir()
         except OSError:
@@ -1376,7 +1482,7 @@ def attach_preserved_data(
     configure_bitwarden_server(vaultwarden_url, cli=cli)
 
     source = PyKeePass(str(db_path), password=keepass_password)
-    age_material = generate_age_identity()
+    age_material = generate_transfer_identities()["vaultwarden"]
     signing_keys = ensure_signing_keypair(key_dir)
     list_command = [cli, "list", "items"]
     if organization_id:
@@ -1527,7 +1633,8 @@ def main() -> None:
     parser.add_argument("--api-key", default=None, help="Vaultwarden API key / bearer token")
     parser.add_argument("--org-name", default=None, help="Organization name used for a dedicated DB import")
     parser.add_argument("--org-id", default=None, help="Vaultwarden organization ID for target imports")
-    parser.add_argument("--config-file", default=DEFAULT_CONFIG_PATH, help="Optional JSON config file path")
+    parser.add_argument("--config-file", default=DEFAULT_CONFIG_PATH, help="Age-encrypted config file path")
+    parser.add_argument("--encrypt-config", action="store_true", help="Encrypt config JSON from stdin, then exit")
     parser.add_argument(
         "--bw-cli",
         action="store_true",
@@ -1554,6 +1661,11 @@ def main() -> None:
         help="Replace the output KDBX if it already exists",
     )
     args = parser.parse_args()
+    if args.encrypt_config:
+        path = Path(args.config_file)
+        identity = config_age_identity(create=not path.exists())
+        save_config_file(path, sys.stdin.buffer.read(), identity)
+        return
 
     if args.bw_attachments and args.dry_run:
         raise SystemExit("--bw-attachments cannot be combined with --dry-run.")
@@ -1582,7 +1694,7 @@ def main() -> None:
         databases = [{}]
     if not databases:
         raise SystemExit(
-            "Define keepass_databases in config.json, or pass --db/--db-dir for a single database."
+            "Define keepass_databases in config.json.age, or pass --db/--db-dir for a single database."
         )
     direction = mode
     if args.bw_cli:
@@ -1717,11 +1829,10 @@ def main() -> None:
                     args.key_file or database_value(database, globals_, "keepass_key_file"),
                 )
 
-    timestamp = export_timestamp()
-    run_temp_dir = temp_dir / f"keepass-export-{timestamp}"
-    run_temp_dir.mkdir(parents=True, exist_ok=True)
+    run_temp_dir = temp_dir / uuid.uuid4().hex
     signing_keys = ensure_signing_keypair(key_dir)
-    age_material = generate_age_identity()
+    age_material = generate_transfer_identities()["vaultwarden"]
+    run_temp_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         for index, database in enumerate(databases, start=1):
             source_paths = []
@@ -1772,7 +1883,7 @@ def main() -> None:
                     print(json.dumps(result, indent=2, default=str))
                     logger.write("database_mirror_planned", direction=direction, result=result)
     finally:
-        shutil.rmtree(run_temp_dir, ignore_errors=True)
+        shutil.rmtree(run_temp_dir)
         try:
             temp_dir.rmdir()
         except OSError:

@@ -20,21 +20,25 @@ Temporary filenames are opaque where the original name may itself be sensitive.
 Attachment names are retained inside encrypted metadata or passed to the target
 through a sanitized handoff name.
 
-## Per-run age identity
+## Per-run transfer identities
 
-At the beginning of a run, the Rust application generates a new post-quantum
-age identity in memory with the `age` crate (`age::pq`, compatible with
+At the beginning of a run, the Rust application generates two post-quantum
+age identities in memory with the `age` crate (`age::pq`, compatible with
 `age-keygen -pq`; the legacy Python script still shells out to it). Classical
-recipients are rejected rather than silently downgraded. It derives the corresponding recipient in
-memory and uses that recipient for every temporary artifact in that run.
+recipients are rejected rather than silently downgraded. The identities are
+distinct, one for KeePass and one for
+Vaultwarden. KeePass exports, attachment uploads, and history archives are
+encrypted to Vaultwarden's recipient. Vaultwarden exports and attachment
+downloads are encrypted to KeePass's recipient. Only the receiving identity can
+decrypt that direction's artifacts; the sending identity cannot.
 
-The private identity:
+Both private identities:
 
-- is held only in process memory
-- is provided to age through standard input when decryption is required
-- is never written to `age-identity.txt` or another identity file
-- is discarded when the process exits
-- is intentionally not recoverable after the run
+- are held only in process memory
+- are used natively in Rust; Python supplies them through anonymous stdin or FIFO streams
+- are never written to `age-identity.txt` or another identity file
+- are discarded when the process exits
+- are intentionally not recoverable after the run
 
 This design is appropriate because the encrypted artifacts are temporary. They
 are not backups and are not intended to be decrypted after the run completes.
@@ -52,20 +56,57 @@ pipe name is reduced to a safe basename so an attachment name cannot traverse
 outside the staging directory. The pipe and its containing directory are
 removed after the command finishes.
 
-## Data not encrypted with age
+## Persistent config, signing keys, and logs
 
-`config.json` is persistent input and must remain readable on future runs, when
-the prior per-run age identity no longer exists. It is therefore protected by
-owner-only `0600` permissions, regular-file and symlink checks, git ignore
-rules, and normal host access controls. Create it with:
+The app generates a separate config age identity on first launch and stores
+it in macOS Keychain under service `org.mirrorvault.age`, account `config`.
+It is reused across launches by both CLIs and never saved as a plaintext key
+file. Keychain refusal or an unavailable existing identity stops the operation.
+An encrypted config is never silently replaced with an empty config.
+
+`config.json.age`, both P-256 signing-key files, and Python JSON-lines logs
+are encrypted to this persistent recipient. Config JSON is parsed only in
+memory. Create or replace config from JSON on stdin:
 
 ```bash
-install -m 600 sample.config.json config.json
+./target/release/mirrorvault --encrypt-config < sample.config.json
 ```
 
-Final `.kdbx` exports are encrypted by KeePass using the configured database
-password and optional key file. Run logs contain operational metadata and
-counts, not exported passwords or attachment contents.
+The checked-in sample contains placeholders only. Supply real credentials
+through an in-memory producer, not a plaintext config editor or temporary file.
+Plaintext config and legacy plaintext signing keys are rejected, not migrated
+automatically. For existing plaintext files, use an in-memory age handoff and
+handle their prior disk exposure separately; encrypting cannot erase old copies.
+
+Without Keychain, `MIRRORVAULT_CONFIG_IDENTITY` can be supplied by an in-memory
+secret provider. No key is generated into a regular file as a fallback.
+**Follow-up:** provide portable OS-backed secure identity storage; Keychain
+is currently the only automatically managed store.
+
+Writes encrypt into an opaque owner-only ciphertext staging file, sync it, then
+atomically replace the destination. Invalid config and failed encryption do
+not replace the previous committed file. Python logs retain their records in
+memory and persist encrypted snapshots, not plaintext JSON-lines append files.
+Rust emits operational events to stderr and does not persist log files.
+
+## Explicit boundaries
+
+Final `.kdbx` backups (including their encrypted native construction) retain
+KeePass encryption so they can be opened directly in KeePass. Ciphertext
+signature sidecars are non-secret DER signatures, not age payloads; no
+plaintext signatures over secrets are created. Source code, placeholder
+templates, and build products are not credential-bearing application data.
+
+This protects application-managed files, not OS swap, crash dumps, terminal
+redirection, or caches independently maintained by external CLIs. Host and
+external-tool protections remain necessary.
+
+Exports are tamper-evident, not filesystem-immutable. The sender signs the
+exact ciphertext generated in memory, not a reopened disk file, without needing
+to decrypt using the receiver's identity. The receiver captures and verifies
+the same ciphertext bytes before age authenticates and decrypts
+the payload. Changing ciphertext or its signature fails closed. A holder of
+the signing private key can still replace and re-sign data.
 
 ## Transport security
 

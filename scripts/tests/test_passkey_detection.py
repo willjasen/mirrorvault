@@ -131,7 +131,8 @@ def test_main_bw_cli_path_rejects_before_server_or_cli_setup() -> None:
             "--config-file",
             str(root / "missing-config.json"),
         ]
-        with patch.object(sys, "argv", argv), patch.object(
+        with patch.object(mirror, "load_config_file", return_value={}), patch.object(mirror, "RunLogger"), \
+                patch.object(sys, "argv", argv), patch.object(
             mirror, "configure_bitwarden_server", side_effect=AssertionError("server configured")
         ):
             try:
@@ -160,7 +161,8 @@ def test_main_rejects_before_age_or_http_for_live_legacy_path() -> None:
             "--config-file",
             str(root / "missing-config.json"),
         ]
-        with patch.object(sys, "argv", argv), patch.object(
+        with patch.object(mirror, "load_config_file", return_value={}), patch.object(mirror, "RunLogger"), \
+                patch.object(sys, "argv", argv), patch.object(
             mirror, "generate_age_identity", side_effect=AssertionError("staging started")
         ), patch.object(mirror.requests, "get", side_effect=AssertionError("network request made")):
             output = io.StringIO()
@@ -193,7 +195,11 @@ def test_dry_run_reports_passkey_count_without_writing_vault() -> None:
             str(root / "missing-config.json"),
         ]
         output = io.StringIO()
-        with patch.object(sys, "argv", argv), patch.object(
+        config = {"global": {"log_dir": str(root / "logs"), "key_dir": str(root / "keys"), "temp_dir": str(root / "temp")}}
+        identity = mirror.generate_age_identity()["identity"]
+        with patch.object(mirror, "load_config_file", return_value=config), \
+                patch.object(mirror, "config_age_identity", return_value=identity), \
+                patch.object(sys, "argv", argv), patch.object(
             mirror.requests, "get", side_effect=AssertionError("network request made")
         ), contextlib.redirect_stdout(output):
             mirror.main()

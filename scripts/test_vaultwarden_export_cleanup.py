@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import os
+from unittest.mock import patch
 from pathlib import Path
 
 import mirror_keepass_to_vaultwarden as mirror
@@ -37,9 +39,9 @@ def run_case(dry_run: bool) -> None:
             signing_keys=None,
         ) -> dict:
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_text(
-                json.dumps({"items": [{"type": 1, "name": "Example"}], "folders": []}),
-                encoding="utf-8",
+            mirror.write_secure_temp_artifact(
+                plaintext=json.dumps({"items": [{"type": 1, "name": "Example"}], "folders": []}).encode(),
+                encrypted_path=output_path, age_recipient=age_recipient, signing_keys=signing_keys,
             )
             created_exports.append(output_path)
             return {"items": [{"type": 1, "name": "Example"}], "folders": []}
@@ -60,7 +62,7 @@ def run_case(dry_run: bool) -> None:
             attachment_manifest=None,
         ) -> dict:
             db_path.parent.mkdir(parents=True, exist_ok=True)
-            db_path.write_text("encrypted backup placeholder", encoding="utf-8")
+            mirror.create_database(str(db_path), password=password)
             return {"database": str(db_path), "items": len(vault_export["items"])}
 
         def fake_list_vaultwarden_items(
@@ -115,8 +117,10 @@ def run_case(dry_run: bool) -> None:
 
 
 def main() -> None:
-    run_case(dry_run=True)
-    run_case(dry_run=False)
+    identity = mirror.generate_age_identity()["identity"]
+    with patch.dict(os.environ, {"MIRRORVAULT_CONFIG_IDENTITY": identity}):
+        run_case(dry_run=True)
+        run_case(dry_run=False)
     print("vaultwarden export cleanup test passed")
 
 

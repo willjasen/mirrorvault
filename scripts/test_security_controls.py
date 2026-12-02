@@ -104,14 +104,16 @@ def test_https_validation() -> None:
 
 def test_config_permissions() -> None:
     with tempfile.TemporaryDirectory(prefix="secure-config-") as temp_dir:
-        config_path = Path(temp_dir) / "config.json"
-        config_path.write_text('{"global": {}}', encoding="utf-8")
+        config_path = Path(temp_dir) / "config.json.age"
+        material = mirror.generate_age_identity()
+        mirror.save_config_file(config_path, b'{"global": {}}', material["identity"])
         config_path.chmod(0o644)
-        mirror.load_config_file(str(config_path))
+        with patch.dict(os.environ, {"MIRRORVAULT_CONFIG_IDENTITY": material["identity"]}):
+            mirror.load_config_file(str(config_path))
         if config_path.stat().st_mode & 0o777 != 0o600:
             raise AssertionError("config file was not restricted to owner-only access")
 
-        symlink_path = Path(temp_dir) / "linked-config.json"
+        symlink_path = Path(temp_dir) / "linked-config.json.age"
         os.symlink(config_path, symlink_path)
         try:
             mirror.load_config_file(str(symlink_path))
