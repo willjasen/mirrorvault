@@ -31,6 +31,22 @@ security and reliability work before production use. KeePass attachment and
 history synchronization is available through `--bw-attachments`. The Python
 script remains available as a legacy compatibility workflow.
 
+### Rust parity checks
+
+Run `cargo test` for synthetic CLI dry runs, passkey rejection, FIFO handoffs,
+server-status checks, and KeePass attachment/history extraction. Run
+`cargo test --test cli_parity -- --ignored` as well for reverse-backup tests
+using a mock Bitwarden CLI and real `age` (with `age-keygen -pq`) and OpenSSL.
+These exercise encrypted staging, cleanup, attachment recovery, group mapping,
+and preservation of empty and populated existing KDBX files.
+
+These are not a live bidirectional round trip: Rust import and attachment
+upload against Vaultwarden remain unverified, and attachment uploads currently
+use an opaque FIFO basename rather than the original attachment name. The
+Python workflow remains necessary until parity is established. The existing
+Python live round-trip test is explicitly opt-in and requires a disposable
+local instance and test-only account; see [scripts/tests/README.md](scripts/tests/README.md).
+
 a small proof-of-concept project for testing a strongbox/keepass export -> vaultwarden mirror while preserving item history and attachments as much as the target api allows. functionality to mirror from vaultwarden to keepass has also been added.
 
 i was able to successfully import two keepass databases into vaultwarden, retaining attachments and history from keepass.
