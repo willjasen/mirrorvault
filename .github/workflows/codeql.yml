@@ -6,6 +6,11 @@ on:
     paths-ignore:
       - '**/*.md'
       - LICENSE
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '25 17 * * 2'
+  workflow_dispatch:
 
 permissions:
   actions: read
@@ -28,6 +33,7 @@ jobs:
           - language: python
             build-mode: none
           - language: rust
+            # The Rust extractor supports only the buildless mode.
             build-mode: none
 
     steps:
