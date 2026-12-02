@@ -205,19 +205,38 @@ pub fn slugify(value: &str) -> String {
         }
     }
     let slug = slug.trim_matches('-');
-    if slug.is_empty() { "database".to_string() } else { slug.to_string() }
+    if slug.is_empty() {
+        "database".to_string()
+    } else {
+        slug.to_string()
+    }
 }
 
 pub fn timestamp_path(path: &Path, timestamp: &str) -> PathBuf {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let suffix = path.extension().map(|value| format!(".{}", value.to_string_lossy())).unwrap_or_default();
+    let suffix = path
+        .extension()
+        .map(|value| format!(".{}", value.to_string_lossy()))
+        .unwrap_or_default();
     path.with_file_name(format!("{stem}-{timestamp}{suffix}"))
 }
 
 pub fn summarize_vaultwarden_export(vault_export: &Value) -> VaultwardenSummary {
-    let items = vault_export.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
-    let folders = vault_export.get("folders").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
-    let collections = vault_export.get("collections").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+    let items = vault_export
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let folders = vault_export
+        .get("folders")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let collections = vault_export
+        .get("collections")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
     let mut counts = BTreeMap::new();
     let mut items_with_attachments = 0;
     let mut attachments = 0;
@@ -263,11 +282,14 @@ fn item_notes(item: &Value) -> String {
         }
     }
     if let Some(fields) = item.get("fields").and_then(Value::as_array) {
-        let custom: Vec<_> = fields.iter().filter_map(|field| {
-            let name = field.get("name").and_then(Value::as_str)?;
-            let value = field.get("value").and_then(Value::as_str).unwrap_or("");
-            Some(format!("- {name}: {value}"))
-        }).collect();
+        let custom: Vec<_> = fields
+            .iter()
+            .filter_map(|field| {
+                let name = field.get("name").and_then(Value::as_str)?;
+                let value = field.get("value").and_then(Value::as_str).unwrap_or("");
+                Some(format!("- {name}: {value}"))
+            })
+            .collect();
         if !custom.is_empty() {
             extras.push(format!("Custom fields:\n{}", custom.join("\n")));
         }
@@ -276,11 +298,19 @@ fn item_notes(item: &Value) -> String {
         notes.to_string()
     } else {
         let metadata = format!("Vaultwarden metadata:\n{}", extras.join("\n"));
-        if notes.is_empty() { metadata } else { format!("{notes}\n\n{metadata}") }
+        if notes.is_empty() {
+            metadata
+        } else {
+            format!("{notes}\n\n{metadata}")
+        }
     }
 }
 
-fn item_group_path(item: &Value, folders: &BTreeMap<String, String>, collections: &BTreeMap<String, String>) -> String {
+fn item_group_path(
+    item: &Value,
+    folders: &BTreeMap<String, String>,
+    collections: &BTreeMap<String, String>,
+) -> String {
     if let Some(folder_id) = item.get("folderId").and_then(Value::as_str)
         && let Some(path) = folders.get(folder_id)
     {
@@ -308,14 +338,17 @@ fn ensure_group(database: &mut Database, path: &str) -> keepass::db::GroupId {
     let mut parent_id = database.root().id();
     for name in normalized.split('/') {
         let existing = database.group(parent_id).and_then(|group| {
-            group.groups()
+            group
+                .groups()
                 .find(|child| child.name.eq_ignore_ascii_case(name))
                 .map(|child| child.id())
         });
         parent_id = if let Some(id) = existing {
             id
         } else {
-            let mut parent = database.group_mut(parent_id).expect("KeePass parent group exists");
+            let mut parent = database
+                .group_mut(parent_id)
+                .expect("KeePass parent group exists");
             let mut group = parent.add_group();
             group.name = name.to_string();
             group.as_ref().id()
@@ -332,7 +365,12 @@ pub fn backup_vaultwarden_to_keepass(
     overwrite: bool,
 ) -> Result<BackupResult> {
     backup_vaultwarden_to_keepass_with_attachments(
-        vault_export, db_path, password, key_file, overwrite, &BTreeMap::new(),
+        vault_export,
+        db_path,
+        password,
+        key_file,
+        overwrite,
+        &BTreeMap::new(),
     )
 }
 
@@ -345,7 +383,10 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
     attachments: &BTreeMap<String, (String, Vec<u8>)>,
 ) -> Result<BackupResult> {
     if db_path.exists() && !overwrite {
-        bail!("{} already exists. Pass --overwrite-backup to replace it.", db_path.display());
+        bail!(
+            "{} already exists. Pass --overwrite-backup to replace it.",
+            db_path.display()
+        );
     }
     if let Some(parent) = db_path.parent() {
         fs::create_dir_all(parent)?;
@@ -358,7 +399,10 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
     let mut folders = BTreeMap::new();
     if let Some(list) = vault_export.get("folders").and_then(Value::as_array) {
         for folder in list {
-            if let (Some(id), Some(name)) = (folder.get("id").and_then(Value::as_str), folder.get("name").and_then(Value::as_str)) {
+            if let (Some(id), Some(name)) = (
+                folder.get("id").and_then(Value::as_str),
+                folder.get("name").and_then(Value::as_str),
+            ) {
                 folders.insert(id.to_string(), name.to_string());
             }
         }
@@ -366,20 +410,40 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
     let mut collections = BTreeMap::new();
     if let Some(list) = vault_export.get("collections").and_then(Value::as_array) {
         for collection in list {
-            if let (Some(id), Some(name)) = (collection.get("id").and_then(Value::as_str), collection.get("name").and_then(Value::as_str)) {
+            if let (Some(id), Some(name)) = (
+                collection.get("id").and_then(Value::as_str),
+                collection.get("name").and_then(Value::as_str),
+            ) {
                 collections.insert(id.to_string(), name.to_string());
             }
         }
     }
 
     let mut counts = BTreeMap::new();
-    for name in ["logins", "secure_notes", "cards", "identities", "attachments", "skipped"] {
+    for name in [
+        "logins",
+        "secure_notes",
+        "cards",
+        "identities",
+        "attachments",
+        "skipped",
+    ] {
         counts.insert(name.to_string(), 0);
     }
-    let items = vault_export.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+    let items = vault_export
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     for item in &items {
-        let group_id = ensure_group(&mut database, &item_group_path(item, &folders, &collections));
-        let name = item.get("name").and_then(Value::as_str).unwrap_or("(untitled)");
+        let group_id = ensure_group(
+            &mut database,
+            &item_group_path(item, &folders, &collections),
+        );
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("(untitled)");
         let item_type = item.get("type").and_then(Value::as_i64).unwrap_or(0);
         let mut entry_added = false;
         let mut group = database.group_mut(group_id).expect("KeePass group exists");
@@ -389,9 +453,14 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
                 let login = item.get("login").cloned().unwrap_or(Value::Null);
                 let username = login.get("username").and_then(Value::as_str).unwrap_or("");
                 let password = login.get("password").and_then(Value::as_str).unwrap_or("");
-                let url = login.get("uris").and_then(Value::as_array).and_then(|uris| {
-                    uris.iter().find_map(|uri| uri.get("uri").and_then(Value::as_str))
-                }).unwrap_or("");
+                let url = login
+                    .get("uris")
+                    .and_then(Value::as_array)
+                    .and_then(|uris| {
+                        uris.iter()
+                            .find_map(|uri| uri.get("uri").and_then(Value::as_str))
+                    })
+                    .unwrap_or("");
                 entry.edit(|entry| {
                     entry.set_unprotected(fields::TITLE, name);
                     entry.set_protected(fields::USERNAME, username);
@@ -415,13 +484,25 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
             }
             3 => {
                 let card = item.get("card").cloned().unwrap_or(Value::Null);
-                let holder = card.get("cardholderName").and_then(Value::as_str).unwrap_or("");
+                let holder = card
+                    .get("cardholderName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let number = card.get("number").and_then(Value::as_str).unwrap_or("");
                 let exp_month = card.get("expMonth").and_then(Value::as_str).unwrap_or("");
                 let exp_year = card.get("expYear").and_then(Value::as_str).unwrap_or("");
                 let brand = card.get("brand").and_then(Value::as_str).unwrap_or("");
                 let code = card.get("code").and_then(Value::as_str).unwrap_or("");
-                let notes = format!("{}\nCardholder: {}\nBrand: {}\nNumber: {}\nExpiration: {}/{}\nCode: {}", item_notes(item), holder, brand, number, exp_month, exp_year, code);
+                let notes = format!(
+                    "{}\nCardholder: {}\nBrand: {}\nNumber: {}\nExpiration: {}/{}\nCode: {}",
+                    item_notes(item),
+                    holder,
+                    brand,
+                    number,
+                    exp_month,
+                    exp_year,
+                    code
+                );
                 entry.edit(|entry| {
                     entry.set_unprotected(fields::TITLE, name);
                     entry.set_protected(fields::USERNAME, holder);
@@ -433,7 +514,11 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
             }
             4 => {
                 let identity = item.get("identity").cloned().unwrap_or(Value::Null);
-                let username = identity.get("username").and_then(Value::as_str).or_else(|| identity.get("email").and_then(Value::as_str)).unwrap_or("");
+                let username = identity
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .or_else(|| identity.get("email").and_then(Value::as_str))
+                    .unwrap_or("");
                 let mut identity_lines = Vec::new();
                 if let Some(object) = identity.as_object() {
                     for (key, value) in object {
@@ -442,7 +527,11 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
                         }
                     }
                 }
-                let notes = if identity_lines.is_empty() { item_notes(item) } else { format!("{}\n{}", item_notes(item), identity_lines.join("\n")) };
+                let notes = if identity_lines.is_empty() {
+                    item_notes(item)
+                } else {
+                    format!("{}\n{}", item_notes(item), identity_lines.join("\n"))
+                };
                 entry.edit(|entry| {
                     entry.set_unprotected(fields::TITLE, name);
                     entry.set_unprotected(fields::USERNAME, username);
@@ -453,14 +542,23 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
             }
             _ => *counts.get_mut("skipped").unwrap() += 1,
         }
-        if entry_added
-            && let Some(list) = item.get("attachments").and_then(Value::as_array)
-        {
+        if entry_added && let Some(list) = item.get("attachments").and_then(Value::as_array) {
             for attachment in list {
-                let id = attachment.get("id").and_then(Value::as_str).or_else(|| attachment.get("fileName").and_then(Value::as_str)).unwrap_or("attachment");
-                let filename = attachment.get("fileName").and_then(Value::as_str).or_else(|| attachment.get("name").and_then(Value::as_str)).unwrap_or(id);
+                let id = attachment
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .or_else(|| attachment.get("fileName").and_then(Value::as_str))
+                    .unwrap_or("attachment");
+                let filename = attachment
+                    .get("fileName")
+                    .and_then(Value::as_str)
+                    .or_else(|| attachment.get("name").and_then(Value::as_str))
+                    .unwrap_or(id);
                 if let Some((name, data)) = attachments.get(id) {
-                    entry.add_attachment(if name.is_empty() { filename } else { name }, KeePassValue::protected(data.clone()));
+                    entry.add_attachment(
+                        if name.is_empty() { filename } else { name },
+                        KeePassValue::protected(data.clone()),
+                    );
                     *counts.get_mut("attachments").unwrap() += 1;
                 }
             }
@@ -472,11 +570,15 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
         key = key.with_password(password);
     }
     if let Some(key_file) = key_file {
-        let mut file = File::open(key_file).with_context(|| format!("could not open key file {}", key_file.display()))?;
+        let mut file = File::open(key_file)
+            .with_context(|| format!("could not open key file {}", key_file.display()))?;
         key = key.with_keyfile(&mut file)?;
     }
-    let mut file = File::create(db_path).with_context(|| format!("could not create {}", db_path.display()))?;
-    database.save(&mut file, key).map_err(|error| anyhow::anyhow!("could not save KDBX: {error}"))?;
+    let mut file =
+        File::create(db_path).with_context(|| format!("could not create {}", db_path.display()))?;
+    database
+        .save(&mut file, key)
+        .map_err(|error| anyhow::anyhow!("could not save KDBX: {error}"))?;
     file.flush()?;
 
     Ok(BackupResult {
@@ -586,7 +688,10 @@ mod tests {
         });
         let backup = dir.path().join("backup.kdbx");
         let mut attachment_data = BTreeMap::new();
-        attachment_data.insert("attachment-1".to_string(), ("server.txt".to_string(), b"server attachment".to_vec()));
+        attachment_data.insert(
+            "attachment-1".to_string(),
+            ("server.txt".to_string(), b"server attachment".to_vec()),
+        );
         let result = backup_vaultwarden_to_keepass_with_attachments(
             &export,
             &backup,
@@ -594,7 +699,8 @@ mod tests {
             None,
             false,
             &attachment_data,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(result.counts["logins"], 2);
         assert_eq!(result.counts["cards"], 1);
         assert_eq!(result.counts["identities"], 1);
