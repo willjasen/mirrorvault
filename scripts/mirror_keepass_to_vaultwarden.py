@@ -25,7 +25,7 @@ import tempfile
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterable, List
+from typing import Any, Dict, Iterable, List, Set
 from urllib.parse import urlparse
 
 import requests
@@ -591,6 +591,10 @@ def safe_handoff_name(name: str) -> str:
     if basename in ("", ".", ".."):
         return "attachment"
     return basename.replace("\x00", "") or "attachment"
+
+
+def attachment_name_exists(name: str, existing_names: Set[str]) -> bool:
+    return name in existing_names
 
 
 def run_command_with_fifo_input(
@@ -1408,7 +1412,7 @@ def attach_preserved_data(
                         age_identity=age_material["identity"],
                         signing_keys=signing_keys,
                     )
-                if name in existing_names:
+                if attachment_name_exists(str(name), existing_names):
                     skipped += 1
                     continue
                 run_command_with_fifo_input(
@@ -1426,6 +1430,7 @@ def attach_preserved_data(
                     staging_dir,
                     str(name),
                 )
+                existing_names.add(name)
                 uploaded += 1
     try:
         temp_dir.rmdir()

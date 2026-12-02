@@ -41,9 +41,10 @@ These exercise encrypted staging, cleanup, attachment recovery, group mapping,
 and preservation of empty and populated existing KDBX files.
 
 These are not a live bidirectional round trip: Rust import and attachment
-upload against Vaultwarden remain unverified, and attachment uploads currently
-use an opaque FIFO basename rather than the original attachment name. The
-Python workflow remains necessary until parity is established. The existing
+upload against Vaultwarden remain unverified. Attachment uploads use the
+original KeePass filename as the FIFO basename, including spaces and Unicode,
+so the Bitwarden CLI can preserve and duplicate-check the name. The Python
+workflow remains necessary until parity is established. The existing
 Python live round-trip test is explicitly opt-in and requires a disposable
 local instance and test-only account; see [scripts/tests/README.md](scripts/tests/README.md).
 

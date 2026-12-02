@@ -395,6 +395,15 @@ mod tests {
     }
 
     #[test]
+    fn handoff_name_preserves_spaces_and_unicode() {
+        assert_eq!(
+            safe_handoff_name("Archive Notes 2026.txt"),
+            "Archive Notes 2026.txt"
+        );
+        assert_eq!(safe_handoff_name("Résumé_日本語.pdf"), "Résumé_日本語.pdf");
+    }
+
+    #[test]
     fn fifo_handoff_delivers_data_without_escaping_or_leaving_files() {
         let root = tempfile::tempdir().unwrap();
         let staging = root.path().join("staging");
