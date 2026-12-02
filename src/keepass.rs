@@ -485,12 +485,35 @@ pub fn timestamp_path(path: &Path, timestamp: &str) -> PathBuf {
     path.with_file_name(format!("{stem}-{timestamp}{suffix}"))
 }
 
+pub fn validate_vaultwarden_export(vault_export: &Value) -> Result<()> {
+    if !vault_export.is_object() {
+        bail!("Malformed Vaultwarden export: top-level JSON must be an object.");
+    }
+
+    let items = vault_export
+        .get("items")
+        .ok_or_else(|| anyhow::anyhow!("Malformed Vaultwarden export: missing `items` array."))?;
+    if !items.is_array() {
+        bail!("Malformed Vaultwarden export: `items` must be an array.");
+    }
+
+    for field in ["folders", "collections"] {
+        if let Some(value) = vault_export.get(field)
+            && !value.is_array()
+        {
+            bail!("Malformed Vaultwarden export: `{field}` must be an array when present.");
+        }
+    }
+
+    Ok(())
+}
+
 pub fn summarize_vaultwarden_export(vault_export: &Value) -> VaultwardenSummary {
     let items = vault_export
         .get("items")
         .and_then(Value::as_array)
         .cloned()
-        .unwrap_or_default();
+        .expect("Vaultwarden export items were validated");
     let folders = vault_export
         .get("folders")
         .and_then(Value::as_array)
@@ -655,6 +678,7 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
     overwrite: bool,
     attachments: &BTreeMap<String, (String, Vec<u8>)>,
 ) -> Result<BackupResult> {
+    validate_vaultwarden_export(vault_export)?;
     if db_path.exists() && !overwrite {
         bail!(
             "{} already exists. Pass --overwrite-backup to replace it.",
@@ -1149,6 +1173,29 @@ mod tests {
         assert_eq!(slugify("Will Example <Team>"), "will-example-team");
         let path = timestamp_path(Path::new("/tmp/test.kdbx"), "20990101-010101");
         assert_eq!(path, PathBuf::from("/tmp/test-20990101-010101.kdbx"));
+    }
+
+    #[test]
+    fn reverse_backup_rejects_malformed_export_items() {
+        let malformed = [
+            serde_json::json!({ "folders": [] }),
+            serde_json::json!({ "items": null }),
+            serde_json::json!({ "items": {"id": "not-an-array"} }),
+        ];
+
+        for export in malformed {
+            let error = validate_vaultwarden_export(&export).unwrap_err();
+            assert!(error.to_string().contains("Malformed Vaultwarden export"));
+        }
+
+        assert!(
+            validate_vaultwarden_export(&serde_json::json!({
+                "folders": [],
+                "collections": [],
+                "items": []
+            }))
+            .is_ok()
+        );
     }
 
     #[test]
