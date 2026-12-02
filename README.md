@@ -72,11 +72,12 @@ scripts/test_docker_roundtrip
 ```
 
 The Docker test provisions Vaultwarden, creates a disposable account, and runs
-the Rust live integration test. The test verifies KeePass login/folder import,
-dry-run history and attachment summaries, fail-closed attachment-upload refusal,
-reverse backups for empty and populated destinations, byte-for-byte preservation
-of existing destination databases, supported P-256 passkey import, and
-fail-closed rejection of unsupported passkey formats. Its synthetic
+the Rust live integration test. The test container logs provisioning and test
+milestones without printing CLI output or account data. The test verifies KeePass
+login/folder import, dry-run history and attachment summaries, fail-closed
+attachment-upload refusal, reverse backups for empty and populated destinations,
+byte-for-byte preservation of existing destination databases, supported P-256
+passkey import, and fail-closed rejection of unsupported passkey formats. Its synthetic
 reverse-backup attachment is uploaded through an opaque FIFO to verify download
 and restoration; it does not claim that Rust can yet preserve KeePass attachment
 names on upload, and it does not verify WebAuthn sign-in.

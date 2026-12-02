@@ -105,6 +105,7 @@ fn fixture_private_key_pem() -> String {
 #[test]
 #[ignore = "requires a disposable local HTTPS Vaultwarden instance and unlocked Bitwarden CLI"]
 fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed_attachments() {
+    println!("ROUNDTRIP_PROGRESS:fixtures");
     let url = std::env::var("VAULTWARDEN_TEST_URL").unwrap_or_default();
     require(&url);
     let bw = std::env::var("BW_CLI").unwrap_or_else(|_| "bw".to_string());
@@ -151,6 +152,7 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
     )
     .unwrap();
 
+    println!("ROUNDTRIP_PROGRESS:dry-run");
     let output = run(
         &[
             "--dry-run",
@@ -191,6 +193,7 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
         );
     }
     save_database(&supported_passkey_source, &mut supported_passkey_database);
+    println!("ROUNDTRIP_PROGRESS:supported-passkey");
     let supported_output = run(
         &[
             "--bw-cli",
@@ -242,6 +245,7 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
         entry.set_protected("KPEX_PASSKEY_PRIVATE_KEY_PEM", "synthetic-not-a-real-key");
     }
     save_database(&passkey_source, &mut passkey_database);
+    println!("ROUNDTRIP_PROGRESS:unsupported-passkey");
     let before_passkey = bw_json(&bw, &["list", "items", "--raw"]);
     let output = run(
         &[
@@ -282,6 +286,7 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
         assert!(!temp.exists() || fs::read_dir(&temp).unwrap().next().is_none());
     }
 
+    println!("ROUNDTRIP_PROGRESS:import");
     let output = run(
         &[
             "--bw-cli",
@@ -302,6 +307,7 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
         String::from_utf8_lossy(&output.stderr)
     );
 
+    println!("ROUNDTRIP_PROGRESS:attachment-refusal");
     let before_attachment_attempt = bw_json(&bw, &["list", "items", "--raw"]);
     let output = run(
         &[
@@ -328,6 +334,7 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
     );
     assert!(!temp.exists() || fs::read_dir(&temp).unwrap().next().is_none());
 
+    println!("ROUNDTRIP_PROGRESS:attachment-recovery");
     let items = bw_json(&bw, &["list", "items", "--raw"]);
     let imported_items = items.as_array().unwrap();
     let matched: Vec<&Value> = imported_items
@@ -405,6 +412,11 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
     assert_eq!(downloaded.stdout, ATTACHMENT);
 
     for populated in [false, true] {
+        if populated {
+            println!("ROUNDTRIP_PROGRESS:reverse-populated");
+        } else {
+            println!("ROUNDTRIP_PROGRESS:reverse-empty");
+        }
         let destination = root.path().join(if populated {
             "populated.kdbx"
         } else {
