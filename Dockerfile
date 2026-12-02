@@ -5,11 +5,6 @@ COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
 RUN cargo build --release --locked
 
-FROM golang:1.25-bookworm AS age-builder
-
-RUN mkdir -p /out \
-    && GOBIN=/out go install filippo.io/age/cmd/...@v1.3.0
-
 FROM node:22-bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -18,19 +13,15 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         gosu \
-        keepassxc \
         openssl \
         python3 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN npm install --global @bitwarden/cli
 
-COPY --from=age-builder /out/age /out/age-keygen /usr/local/bin/
 COPY --from=rust-builder /build/target/release/mirrorvault /usr/local/bin/mirrorvault
 
-RUN age-keygen -pq >/dev/null \
-    && keepassxc-cli --version >/dev/null \
-    && bw --version >/dev/null \
+RUN bw --version >/dev/null \
     && mirrorvault --help >/dev/null
 
 WORKDIR /app

@@ -1074,7 +1074,7 @@ fn run() -> Result<()> {
 
     if !cli.dry_run && (vault_url.is_some() || api_key.is_some()) {
         bail!(
-            "Direct Vaultwarden API imports are not implemented in Rust. Use --bw-cli for a live import, --dry-run for a report, or the legacy Python CLI for the API workflow."
+            "Direct Vaultwarden API imports are disabled. Use --bw-cli for a supported live import or --dry-run for a report."
         );
     }
 
@@ -1197,7 +1197,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_python_mode_aliases_and_cli_override() {
+    fn accepts_legacy_mode_aliases_and_cli_override() {
         let cli = default_cli();
         assert_eq!(
             Mode::resolve(Some("keepass-to-bw"), &cli).unwrap(),
@@ -1242,7 +1242,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires age with post-quantum support and openssl"]
     fn keepass_xml_is_encrypted_in_staging_and_streamed_without_plaintext_files() {
         use std::os::unix::fs::PermissionsExt;
 
