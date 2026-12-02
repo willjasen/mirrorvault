@@ -771,6 +771,8 @@ fn reverse_backup(
         let mut vault_export: serde_json::Value = serde_json::from_slice(
             &security::decrypt_verified_file(&export_path, identity, key_dir)?,
         )?;
+        keepass::validate_vaultwarden_export(&vault_export)
+            .context("Vaultwarden export validation failed")?;
 
         let mut list_command = vec![
             bw.to_string(),
