@@ -5,8 +5,10 @@ use mirrorvault::{config, keepass, report, security};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::env;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -123,11 +125,6 @@ fn iter_kdbx_files(path: &Path) -> Result<Vec<PathBuf>> {
     }
     found.sort();
     Ok(found)
-}
-
-fn require_no_passkeys(path: &Path, password: &str, key_file: Option<&Path>) -> Result<()> {
-    let database = keepass::open_database(path, password, key_file)?;
-    refuse_passkeys(&database)
 }
 
 fn refuse_passkeys(database: &Database) -> Result<()> {
@@ -449,12 +446,391 @@ fn attachment_name_exists(name: &str, existing_names: &std::collections::HashSet
     existing_names.contains(name)
 }
 
-fn ensure_attachment_filename_supported() -> Result<()> {
-    bail!(
-        "Vaultwarden attachment upload cannot preserve the original KeePass filename: \
-         the available Bitwarden CLI upload mechanism derives the filename from the FIFO path. \
-         Refusing the upload to avoid a misleading name."
-    )
+fn validate_attachment_filename(name: &str) -> Result<()> {
+    if name.trim().is_empty() || name.chars().any(char::is_control) {
+        bail!("KeePass attachment filename cannot be represented safely; no upload was attempted.");
+    }
+    Ok(())
+}
+
+fn encode_rfc5987_filename(name: &str) -> String {
+    name.as_bytes()
+        .iter()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'&'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+            {
+                char::from(*byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+fn decode_http_response(response: &[u8]) -> Result<(u16, Vec<u8>)> {
+    let header_end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .context("Bitwarden local API returned an invalid HTTP response")?;
+    let headers = std::str::from_utf8(&response[..header_end])
+        .context("Bitwarden local API returned invalid HTTP headers")?;
+    let status = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .context("Bitwarden local API returned an invalid HTTP status")?;
+    let body = &response[header_end + 4..];
+    if headers.lines().any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.eq_ignore_ascii_case("transfer-encoding")
+                && value.trim().eq_ignore_ascii_case("chunked")
+        })
+    }) {
+        let mut decoded = Vec::new();
+        let mut offset = 0;
+        loop {
+            if offset > body.len() {
+                bail!("Bitwarden local API returned malformed chunked data");
+            }
+            let line_end = body[offset..]
+                .windows(2)
+                .position(|window| window == b"\r\n")
+                .map(|index| offset + index)
+                .context("Bitwarden local API returned malformed chunked data")?;
+            let size = std::str::from_utf8(&body[offset..line_end])
+                .context("Bitwarden local API returned malformed chunk size")?
+                .split(';')
+                .next()
+                .unwrap_or_default();
+            let size = usize::from_str_radix(size, 16)
+                .context("Bitwarden local API returned malformed chunk size")?;
+            offset = line_end + 2;
+            if size == 0 {
+                break;
+            }
+            let end = offset
+                .checked_add(size)
+                .context("Bitwarden local API response was too large")?;
+            let chunk_end = end
+                .checked_add(2)
+                .context("Bitwarden local API response was too large")?;
+            if chunk_end > body.len() || &body[end..chunk_end] != b"\r\n" {
+                bail!("Bitwarden local API returned malformed chunked data");
+            }
+            decoded.extend_from_slice(&body[offset..end]);
+            offset = chunk_end;
+        }
+        return Ok((status, decoded));
+    }
+
+    let content_length = headers.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())
+            .flatten()
+    });
+    if let Some(length) = content_length {
+        if body.len() < length {
+            bail!("Bitwarden local API returned an incomplete response");
+        }
+        return Ok((status, body[..length].to_vec()));
+    }
+    Ok((status, body.to_vec()))
+}
+
+#[cfg(unix)]
+fn send_bw_serve_request(
+    socket_path: &Path,
+    method: &str,
+    target: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>)> {
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(socket_path)
+        .context("could not connect to the private Bitwarden CLI socket")?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    write!(
+        stream,
+        "{method} {target} HTTP/1.1\r\nHost: localhost:8087\r\nConnection: close\r\n"
+    )?;
+    if let Some(content_type) = content_type {
+        write!(stream, "Content-Type: {content_type}\r\n")?;
+    }
+    write!(stream, "Content-Length: {}\r\n\r\n", body.len())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    decode_http_response(&response)
+}
+
+#[cfg(unix)]
+struct BwServe {
+    child: Child,
+    _socket_dir: tempfile::TempDir,
+    socket_path: PathBuf,
+}
+
+#[cfg(unix)]
+impl BwServe {
+    fn start(bw: &str) -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let socket_dir = tempfile::Builder::new()
+            .prefix(".mv-")
+            .tempdir_in("/tmp")
+            .context("could not create private Bitwarden socket directory")?;
+        std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let socket_path = socket_dir.path().join("socket");
+        if socket_path.as_os_str().as_encoded_bytes().len() >= 100 {
+            bail!("The system temporary path is too long for a private Bitwarden socket.");
+        }
+        let hostname = format!("unix://{}", socket_path.display());
+        let child = Command::new(bw)
+            .args(["serve", "--hostname", &hostname])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("could not start {bw} serve on a private Unix socket"))?;
+        let mut server = Self {
+            child,
+            _socket_dir: socket_dir,
+            socket_path,
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match send_bw_serve_request(&server.socket_path, "GET", "/status", None, &[]) {
+                Ok((200, _)) => {
+                    std::fs::set_permissions(
+                        &server.socket_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    )
+                    .context("could not restrict Bitwarden local API socket permissions")?;
+                    return Ok(server);
+                }
+                Ok((status, _)) if Instant::now() >= deadline => {
+                    bail!("Bitwarden local API did not become ready (HTTP {status}).");
+                }
+                Err(error) if Instant::now() >= deadline => {
+                    return Err(error).context("Bitwarden local API did not become ready");
+                }
+                _ => {}
+            }
+            if let Some(status) = server
+                .child
+                .try_wait()
+                .context("could not check Bitwarden local API process")?
+            {
+                bail!("Bitwarden local API exited before becoming ready ({status}).");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn upload_attachment(&self, item_id: &str, name: &str, bytes: &[u8]) -> Result<String> {
+        upload_attachment_to_bw_serve(&self.socket_path, item_id, name, bytes)
+    }
+}
+
+#[cfg(unix)]
+fn upload_attachment_to_bw_serve(
+    socket_path: &Path,
+    item_id: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<String> {
+    validate_attachment_filename(name)?;
+    static BOUNDARY_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let boundary = loop {
+        let candidate = format!(
+            "mirrorvault-{:x}-{:x}",
+            std::process::id(),
+            BOUNDARY_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        if !bytes
+            .windows(candidate.len())
+            .any(|window| window == candidate.as_bytes())
+        {
+            break candidate;
+        }
+    };
+    let encoded_name = encode_rfc5987_filename(name);
+    let prefix = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+         filename=\"handoff\"; filename*=UTF-8''{encoded_name}\r\n\
+         Content-Type: application/octet-stream\r\n\r\n"
+    );
+    let suffix = format!("\r\n--{boundary}--\r\n");
+    let mut body = Vec::with_capacity(prefix.len() + bytes.len() + suffix.len());
+    body.extend_from_slice(prefix.as_bytes());
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(suffix.as_bytes());
+    let item_id = url::form_urlencoded::byte_serialize(item_id.as_bytes()).collect::<String>();
+    let target = format!("/attachment?itemid={item_id}");
+    let (status, response) = send_bw_serve_request(
+        socket_path,
+        "POST",
+        &target,
+        Some(&format!("multipart/form-data; boundary={boundary}")),
+        &body,
+    )?;
+    if status != 200 {
+        bail!("Bitwarden local API rejected an attachment upload (HTTP {status}).");
+    }
+    let result: Value = serde_json::from_slice(&response)
+        .context("Bitwarden local API returned invalid attachment metadata")?;
+    if result.get("success").and_then(Value::as_bool) != Some(true) {
+        bail!("Bitwarden local API could not upload an attachment.");
+    }
+    result
+        .pointer("/data/attachments")
+        .and_then(Value::as_array)
+        .and_then(|attachments| {
+            attachments
+                .iter()
+                .find(|attachment| attachment.get("fileName").and_then(Value::as_str) == Some(name))
+        })
+        .and_then(|attachment| attachment.get("id").and_then(Value::as_str))
+        .map(str::to_string)
+        .context("Bitwarden did not confirm the original attachment filename")
+}
+
+#[cfg(unix)]
+impl Drop for BwServe {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Debug)]
+struct AttachmentUpload {
+    item_id: String,
+    name: String,
+    bytes: Vec<u8>,
+}
+
+fn plan_preserved_uploads(
+    entries: Vec<keepass::PreservedEntry>,
+    imported: Vec<Value>,
+    organization_id: Option<&str>,
+) -> Result<(Vec<AttachmentUpload>, usize)> {
+    let mut candidates: HashMap<String, Vec<Value>> = HashMap::new();
+    for item in imported {
+        if organization_id.is_none()
+            && item
+                .get("organizationId")
+                .is_some_and(|value| !value.is_null())
+        {
+            continue;
+        }
+        let login = item.get("login").and_then(Value::as_object);
+        let uri = login
+            .and_then(|login| login.get("uris"))
+            .and_then(Value::as_array)
+            .and_then(|uris| uris.first())
+            .and_then(|uri| uri.get("uri"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let key = keepass::item_match_key(
+            item.get("name").and_then(Value::as_str).unwrap_or(""),
+            login
+                .and_then(|login| login.get("username"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            uri,
+        );
+        candidates.entry(key).or_default().push(item);
+    }
+
+    let mut source_counts: HashMap<String, usize> = HashMap::new();
+    for entry in &entries {
+        if !entry.attachments.is_empty() || entry.history.is_some() {
+            *source_counts
+                .entry(keepass::item_match_key(
+                    &entry.title,
+                    &entry.username,
+                    &entry.url,
+                ))
+                .or_default() += 1;
+        }
+    }
+
+    let mut uploads = Vec::new();
+    let mut skipped = 0usize;
+    let mut sequence = 0usize;
+    for entry in entries {
+        if entry.attachments.is_empty() && entry.history.is_none() {
+            continue;
+        }
+        let key = keepass::item_match_key(&entry.title, &entry.username, &entry.url);
+        if source_counts.get(&key) != Some(&1) {
+            bail!(
+                "KeePass entries with preserved data have ambiguous Vaultwarden matches. No attachments were uploaded."
+            );
+        }
+        let matches = candidates.get(&key).map(Vec::as_slice).unwrap_or_default();
+        if matches.len() != 1 {
+            bail!(
+                "A KeePass entry with preserved data does not have exactly one Vaultwarden match. No attachments were uploaded."
+            );
+        }
+        let item = &matches[0];
+        let item_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .context("matched Vaultwarden item has no id")?;
+        let existing_names: std::collections::HashSet<String> = item
+            .get("attachments")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|attachment| attachment.get("fileName").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        let mut item_uploads = entry.attachments;
+        if let Some(history) = entry.history {
+            sequence += 1;
+            item_uploads.push((format!("keepass-history-{sequence}.json"), history));
+        }
+
+        for (name, bytes) in item_uploads {
+            validate_attachment_filename(&name)?;
+            if attachment_name_exists(&name, &existing_names) {
+                skipped += 1;
+                continue;
+            }
+            uploads.push(AttachmentUpload {
+                item_id: item_id.to_string(),
+                name,
+                bytes,
+            });
+        }
+    }
+    Ok((uploads, skipped))
 }
 
 fn attach_preserved_data(
@@ -464,10 +840,10 @@ fn attach_preserved_data(
     temp_dir: &Path,
     key_dir: &Path,
 ) -> Result<serde_json::Value> {
-    let path = &source.path;
-    let password = &source.password;
-    let key_file = source.key_file.as_deref();
-    require_no_passkeys(path, password, key_file)?;
+    let database =
+        keepass::open_database(&source.path, &source.password, source.key_file.as_deref())?;
+    refuse_passkeys(&database)?;
+    let entries = keepass::collect_preserved_entries(&database)?;
     if !security::command_exists(bw) {
         bail!("Bitwarden CLI not found.");
     }
@@ -481,8 +857,6 @@ fn attach_preserved_data(
         bw,
     )?;
 
-    let database = keepass::open_database(path, password, key_file)?;
-    let entries = keepass::collect_preserved_entries(&database);
     let mut list_command = vec![
         bw.to_string(),
         "list".to_string(),
@@ -500,104 +874,47 @@ fn attach_preserved_data(
     }
     let imported: Vec<serde_json::Value> =
         serde_json::from_slice(&output.stdout).context("invalid Bitwarden item JSON")?;
-    let mut candidates: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
-    for item in imported {
-        if org_id.is_none()
-            && item
-                .get("organizationId")
-                .is_some_and(|value| !value.is_null())
-        {
-            continue;
-        }
-        let login = item.get("login").and_then(|v| v.as_object());
-        let uri = login
-            .and_then(|login| login.get("uris"))
-            .and_then(|uris| uris.as_array())
-            .and_then(|uris| uris.first())
-            .and_then(|uri| uri.get("uri"))
-            .and_then(|uri| uri.as_str())
-            .unwrap_or("");
-        let key = keepass::item_match_key(
-            item.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-            login
-                .and_then(|login| login.get("username"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(""),
-            uri,
-        );
-        candidates.entry(key).or_default().push(item);
+    let (uploads, skipped) = plan_preserved_uploads(entries, imported, org_id.as_deref())?;
+
+    if uploads.is_empty() {
+        return Ok(serde_json::json!({
+            "uploaded": 0,
+            "skipped": skipped,
+            "organization_id": org_id
+        }));
     }
 
-    std::fs::create_dir_all(temp_dir)?;
-    let staging = tempfile::Builder::new()
-        .prefix("keepass-vaultwarden-")
-        .tempdir_in(temp_dir)
-        .context("could not create attachment staging directory")?;
-    let (identity, recipient) = &security::transfer_identities()?.vaultwarden;
-    let mut uploaded = 0usize;
-    let mut skipped = 0usize;
-    let mut sequence = 0usize;
+    #[cfg(not(unix))]
+    bail!("Forward attachment uploads require the Bitwarden CLI private Unix-socket API.");
 
-    for entry in entries {
-        let key = keepass::item_match_key(&entry.title, &entry.username, &entry.url);
-        let Some(matches) = candidates.get_mut(&key) else {
-            continue;
-        };
-        let Some(item) = matches.first().cloned() else {
-            continue;
-        };
-        matches.remove(0);
-        let item_id = item
-            .get("id")
-            .and_then(|v| v.as_str())
-            .context("matched Vaultwarden item has no id")?;
-        let existing_names: std::collections::HashSet<String> = item
-            .get("attachments")
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|attachment| attachment.get("fileName").and_then(|v| v.as_str()))
-            .map(str::to_string)
-            .collect();
-        let mut uploaded_names = existing_names.clone();
-
-        let mut uploads = entry.attachments;
-        if let Some(history) = entry.history {
-            sequence += 1;
-            uploads.push((format!("keepass-history-{sequence}.json"), history));
-        }
-
-        for (name, bytes) in uploads {
-            if attachment_name_exists(&name, &uploaded_names) {
-                skipped += 1;
-                continue;
-            }
-            ensure_attachment_filename_supported()?;
-            let attachment_dir = tempfile::Builder::new()
-                .prefix(".entry-")
-                .tempdir_in(staging.path())
-                .context("could not create encrypted attachment directory")?;
-            let encrypted = attachment_dir.path().join("data.age");
-            security::write_secure_temp_artifact(&bytes, &encrypted, recipient, key_dir)?;
+    #[cfg(unix)]
+    with_private_staging_dir(temp_dir, |run_dir| {
+        let (identity, recipient) = &security::transfer_identities()?.vaultwarden;
+        let mut prepared = Vec::with_capacity(uploads.len());
+        for (index, upload) in uploads.iter().enumerate() {
+            let encrypted = run_dir.join(format!("attachment-{index}.age"));
+            security::write_secure_temp_artifact(&upload.bytes, &encrypted, recipient, key_dir)?;
             let plaintext = security::decrypt_verified_file(&encrypted, identity, key_dir)?;
-            let command = vec![
-                bw.to_string(),
-                "--quiet".to_string(),
-                "create".to_string(),
-                "attachment".to_string(),
-                "--file".to_string(),
-                "{fifo}".to_string(),
-                "--itemid".to_string(),
-                item_id.to_string(),
-            ];
-            security::run_with_fifo(&command, &plaintext, staging.path(), &name)?;
-            uploaded_names.insert(name);
-            uploaded += 1;
+            prepared.push((upload.item_id.as_str(), upload.name.as_str(), plaintext));
         }
-    }
+
+        let server = BwServe::start(bw)?;
+        for (item_id, name, bytes) in &prepared {
+            server.upload_attachment(item_id, name, bytes)?;
+        }
+        drop(server);
+        let sync = Command::new(bw)
+            .arg("sync")
+            .output()
+            .context("could not run Bitwarden CLI sync after attachment uploads")?;
+        if !sync.status.success() {
+            bail!("Bitwarden CLI sync failed after attachment uploads.");
+        }
+        Ok(())
+    })?;
 
     Ok(serde_json::json!({
-        "uploaded": uploaded,
+        "uploaded": uploads.len(),
         "skipped": skipped,
         "organization_id": org_id
     }))
@@ -1124,6 +1441,36 @@ mod tests {
     use super::*;
     use ::keepass::db::fields;
 
+    #[cfg(unix)]
+    fn receive_request(stream: &mut std::os::unix::net::UnixStream) -> Vec<u8> {
+        use std::io::Read;
+
+        let mut request = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            let count = stream.read(&mut buffer).unwrap();
+            if count == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..count]);
+            let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("Content-Length: ")
+                        .and_then(|value| value.parse::<usize>().ok())
+                })
+                .unwrap();
+            if request.len() >= header_end + 4 + content_length {
+                break;
+            }
+        }
+        request
+    }
+
     fn default_cli() -> Cli {
         Cli::try_parse_from(["mirrorvault"]).unwrap()
     }
@@ -1167,10 +1514,136 @@ mod tests {
     }
 
     #[test]
-    fn attachment_upload_without_filename_support_fails_explicitly() {
-        let error = ensure_attachment_filename_supported().unwrap_err();
-        assert!(error.to_string().contains("cannot preserve"));
-        assert!(error.to_string().contains("FIFO"));
+    fn preserved_upload_planning_requires_one_exact_item_and_skips_existing_names() {
+        let entry = || keepass::PreservedEntry {
+            title: "Synthetic login".into(),
+            username: "synthetic-user".into(),
+            url: "https://example.test".into(),
+            attachments: vec![("fixture.txt".into(), b"synthetic attachment".to_vec())],
+            history: Some(b"{\"schema_version\":1}".to_vec()),
+        };
+        let item = serde_json::json!({
+            "id": "item-1",
+            "name": "Synthetic login",
+            "login": {
+                "username": "synthetic-user",
+                "uris": [{"uri":"https://example.test"}]
+            }
+        });
+
+        let (uploads, skipped) =
+            plan_preserved_uploads(vec![entry()], vec![item.clone()], None).unwrap();
+        assert_eq!(uploads.len(), 2);
+        assert_eq!(uploads[0].item_id, "item-1");
+        assert_eq!(uploads[0].name, "fixture.txt");
+        assert_eq!(uploads[0].bytes, b"synthetic attachment");
+        assert_eq!(uploads[1].name, "keepass-history-1.json");
+        assert_eq!(skipped, 0);
+
+        let mut existing = item.clone();
+        existing["attachments"] = serde_json::json!([{"fileName":"fixture.txt"}]);
+        let (uploads, skipped) =
+            plan_preserved_uploads(vec![entry()], vec![existing], None).unwrap();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].name, "keepass-history-1.json");
+        assert_eq!(skipped, 1);
+
+        assert!(
+            plan_preserved_uploads(vec![entry()], Vec::new(), None)
+                .unwrap_err()
+                .to_string()
+                .contains("does not have exactly one")
+        );
+        assert!(
+            plan_preserved_uploads(vec![entry()], vec![item.clone(), item], None)
+                .unwrap_err()
+                .to_string()
+                .contains("does not have exactly one")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attachment_upload_preserves_unicode_filename_without_putting_it_in_a_path() {
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("socket");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let name = "Résumé_日本語.txt";
+        let content = b"synthetic binary\0attachment";
+        let response_name = name.to_string();
+        let expected_content = content.to_vec();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = receive_request(&mut stream);
+            let header_end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            assert!(headers.starts_with("POST /attachment?itemid=item-1 "));
+            let body = &request[header_end + 4..];
+            assert!(
+                body.windows(
+                    b"filename*=UTF-8''R%C3%A9sum%C3%A9_%E6%97%A5%E6%9C%AC%E8%AA%9E.txt".len()
+                )
+                .any(|w| w == b"filename*=UTF-8''R%C3%A9sum%C3%A9_%E6%97%A5%E6%9C%AC%E8%AA%9E.txt")
+            );
+            assert!(
+                body.windows(expected_content.len())
+                    .any(|w| w == expected_content)
+            );
+            let body = serde_json::json!({
+                "success": true,
+                "data": {"attachments": [{
+                    "id": "synthetic-attachment-id",
+                    "fileName": response_name
+                }]}
+            })
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+
+        assert!(!socket.to_string_lossy().contains(name));
+        let attachment_id =
+            upload_attachment_to_bw_serve(&socket, "item-1", name, content).unwrap();
+        assert_eq!(attachment_id, "synthetic-attachment-id");
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attachment_upload_rejects_unconfirmed_metadata_and_unsafe_names() {
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("socket");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _request = receive_request(&mut stream);
+            let body = r#"{"success":false}"#;
+            write!(
+                stream,
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+
+        let error =
+            upload_attachment_to_bw_serve(&socket, "item-1", "fixture.txt", b"synthetic data")
+                .unwrap_err();
+        assert!(error.to_string().contains("HTTP 400"));
+        assert!(validate_attachment_filename("bad\nname").is_err());
+        server.join().unwrap();
     }
 
     #[test]

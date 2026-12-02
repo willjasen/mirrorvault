@@ -25,17 +25,22 @@ it, resolves each configured database's paths and credentials independently,
 and resolves organization names through the unlocked Bitwarden CLI when
 needed. The Rust CLI is the only supported runtime. It supports KeePass-to-Vaultwarden
 reports and `--bw-cli` imports, plus Vaultwarden-to-KeePass backups. Its
-`--bw-attachments` path fails closed when an upload is required: the Bitwarden
-CLI derives the uploaded filename from the FIFO path, whose basename must
-remain opaque.
+`--bw-attachments` mode preserves source attachments and KeePass history after
+the current-item import. It uploads through the Bitwarden CLI's local
+`bw serve` API over a private Unix socket, so filenames are sent as in-memory
+metadata rather than exposed in temporary paths.
 
 Rust `--bw-cli` serializes the opened database directly to KeePass XML in
 memory; it does not require `keepassxc-cli`. It preserves nested group names
 as folders and entry string fields, including custom and protected fields.
 Bitwarden imports each entry as a login. KeePass history and binary attachments
-are not part of this XML importer. The Rust `--bw-attachments` path refuses
-uploads until it can preserve their filenames without exposing them in
-temporary-path metadata. The XML importer also omits group notes, tags,
+are not part of this XML importer. Run `--bw-attachments` separately after
+`--bw-cli`; it adds each source binary and a `keepass-history-N.json` archive
+to its matched Vaultwarden item. History archives retain serialized KeePass
+revision entries, including custom fields and historical attachments.
+The attachment pass rejects missing or ambiguous item matches before making
+Vaultwarden changes, and confirms that every uploaded filename matches the
+requested name. The XML importer also omits group notes, tags,
 Auto-Type settings, custom metadata, override URLs, icons/colors, expiration
 state, and timestamps. The Rust serializer rejects unsupported group/entry
 metadata it can detect, as well as empty field names, whitespace-only values,
@@ -46,8 +51,7 @@ The Rust `--vaultwarden-to-keepass` workflow has synthetic and opt-in live
 coverage, but still needs further security and reliability review before
 production use. The retired Python synchronization CLI was removed because it
 had no unique supported workflow. The optional Python browser interface is a
-separate UI layer over the Rust CLI; forward KeePass attachment/history upload
-remains unsupported by the Rust CLI.
+separate UI layer over the Rust CLI.
 
 ### Rust parity checks
 
@@ -57,10 +61,9 @@ reverse-backup tests using native Rust post-quantum age encryption and a mock
 Bitwarden CLI. These exercise encrypted staging, cleanup, attachment recovery,
 group mapping, and preservation of empty and populated existing KDBX files.
 
-These mock tests are not a live bidirectional round trip. Attachment FIFO
-basenames are opaque and never contain KeePass filenames. The Bitwarden CLI
-cannot separately set an attachment filename, so KeePass-to-Vaultwarden
-attachment uploads fail explicitly rather than upload with a misleading name.
+These mock tests are not a live bidirectional round trip. KeePass-to-Vaultwarden
+attachments use the CLI local API with filenames sent in memory; no plaintext
+attachment or filename is written to a temporary path.
 
 ### Opt-in Rust live round trip
 
@@ -74,18 +77,18 @@ scripts/test_docker_roundtrip
 The Docker test provisions Vaultwarden, creates a disposable account, and runs
 the Rust live integration test. The test container logs provisioning and test
 milestones without printing CLI output or account data. The test verifies KeePass
-login/folder import, dry-run history and attachment summaries, fail-closed
-attachment-upload refusal, reverse backups for empty and populated destinations,
-byte-for-byte preservation of existing destination databases, supported P-256
-passkey import, and fail-closed rejection of unsupported passkey formats. Its synthetic
+login/folder import, attachment and history preservation, reverse backups for
+empty and populated destinations, byte-for-byte preservation of existing
+destination databases, supported P-256 passkey import, and fail-closed rejection
+of unsupported passkey formats. Its synthetic
 reverse-backup attachment is uploaded through an opaque FIFO to verify download
 and restoration; it does not claim that Rust can yet preserve KeePass attachment
 names on upload, and it does not verify WebAuthn sign-in.
 
 This builds the Rust CLI/test runner, starts a disposable Vaultwarden instance,
 creates a random test-only account, and configures trusted local HTTPS automatically.
-It checks KeePass-to-Vaultwarden import, passwords, URLs, refusal to upload
-attachments with a misleading filename, and Vaultwarden-to-KeePass backups for
+It checks KeePass-to-Vaultwarden import, passwords, URLs, attachment content and
+original filenames, KeePass history archives, and Vaultwarden-to-KeePass backups for
 empty and populated destinations, preserving the original files byte-for-byte.
 It also checks native P-256/ECDSA passkey transfer both ways and fail-closed
 rejection of unsupported passkey formats without changing the source or
@@ -113,10 +116,9 @@ cargo test --test live_round_trip -- --ignored --nocapture
 ```
 
 The test creates only synthetic KeePass entries and attachments, imports through
-Rust `--bw-cli`, confirms `--bw-attachments` fails closed without changing the
-vault, verifies dry-run history/attachment summaries and folder assignment, and
-performs both empty and populated-database reverse backups. It uses an opaque FIFO
-to add a synthetic attachment for reverse-download coverage. It refuses non-local
+Rust `--bw-cli`, runs `--bw-attachments` to preserve the original filename and
+binary contents, and verifies the JSON history archive before performing both
+empty and populated-database reverse backups. It refuses non-local
 HTTPS targets and never replaces an existing destination database. Passkey entries
 also include supported P-256 import and fail-closed rejection of unsupported
 formats; the test does not verify WebAuthn sign-in.
@@ -349,6 +351,16 @@ scripts/mirror_keepass_to_vaultwarden \
   --bw-cli
 ```
 
+After the item import succeeds, run the separate preservation pass with the
+same source and organization settings:
+
+```bash
+scripts/mirror_keepass_to_vaultwarden \
+  --config-file config.json.age \
+  --db ./nerdhirn.kdbx \
+  --bw-attachments
+```
+
 The Rust CLI serializes supported KeePass data to XML in memory and passes it
 to `bw import keepass2xml --organizationid ...`. Vaultwarden receives the
 Bitwarden-encrypted records; no plaintext cipher POST is used. Before the
@@ -395,4 +407,4 @@ For a quick count without creating the KDBX, add `--dry-run`.
 ## Notes
 
 - A live import needs an unlocked Bitwarden CLI session and, if desired, a target organization.
-- For a production migration, we should keep a full source-history archive alongside the imported vault because KeePass revision history is richer than the Bitwarden/Vaultwarden import path typically preserves.
+- KeePass revision history is retained as a per-item JSON attachment; keep the original encrypted KDBX as the authoritative source archive.

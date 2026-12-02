@@ -15,6 +15,7 @@ const BACKUP_PASSWORD: &str = "synthetic-live-roundtrip-backup-password";
 const TITLE: &str = "Synthetic Rust live round-trip";
 const USERNAME: &str = "synthetic-rust-user";
 const ATTACHMENT: &[u8] = b"Synthetic Rust live attachment";
+const ATTACHMENT_NAME: &str = "Synthetic résumé_日本語.bin";
 const FIXTURE_KEY_VALUE: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgmr4GQQjerojFuf0ZouOuUllMvAwxZSZAfB6gwDYcLiehRANCAAT0WR5zVSp6ieusvjkLkzaGc7fjGBmwpiuLPxR_d-ZjqMI9L2DKh-takp6wGt2x0n4jzr1KA352NZg0vjZX9CHh";
 
 fn require(url: &str) {
@@ -91,24 +92,6 @@ fn bw_json(bw: &str, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn upload_synthetic_attachment(bw: &str, item_id: &str, staging_dir: &Path) {
-    let command = [
-        bw,
-        "--quiet",
-        "create",
-        "attachment",
-        "--file",
-        "{fifo}",
-        "--itemid",
-        item_id,
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect::<Vec<_>>();
-    mirrorvault::security::run_with_fifo(&command, ATTACHMENT, staging_dir, "synthetic-attachment")
-        .unwrap();
-}
-
 fn fixture_private_key_pem() -> String {
     let der = URL_SAFE_NO_PAD.decode(FIXTURE_KEY_VALUE).unwrap();
     let encoded = STANDARD.encode(der);
@@ -123,7 +106,7 @@ fn fixture_private_key_pem() -> String {
 
 #[test]
 #[ignore = "requires a disposable local HTTPS Vaultwarden instance and unlocked Bitwarden CLI"]
-fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed_attachments() {
+fn rust_live_round_trip_preserves_attachments_history_and_destinations() {
     println!("ROUNDTRIP_PROGRESS:fixtures");
     let url = std::env::var("VAULTWARDEN_TEST_URL").unwrap_or_default();
     require(&url);
@@ -143,7 +126,7 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
         entry.set_protected(fields::PASSWORD, "synthetic-previous-password");
         entry.set_unprotected(fields::URL, "https://example.invalid");
         entry.add_attachment(
-            "opaque-synthetic-attachment",
+            ATTACHMENT_NAME,
             keepass::db::Value::protected(ATTACHMENT.to_vec()),
         );
         entry.edit_tracking(|entry| {
@@ -321,8 +304,6 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
         String::from_utf8_lossy(&output.stderr)
     );
 
-    println!("ROUNDTRIP_PROGRESS:attachment-refusal");
-    let before_attachment_attempt = bw_json(&bw, &["list", "items", "--raw"]);
     let output = run(
         &[
             "--bw-attachments",
@@ -336,15 +317,13 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
         &bw,
         PASSWORD,
     );
-    assert!(!output.status.success());
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("cannot preserve the original KeePass filename"));
-    assert!(!error.contains("opaque-synthetic-attachment"));
-    assert!(!error.contains(std::str::from_utf8(ATTACHMENT).unwrap()));
-    assert_eq!(
-        bw_json(&bw, &["list", "items", "--raw"]),
-        before_attachment_attempt
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
+    let attachment_report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(attachment_report["databases"][0]["uploaded"], 2);
     assert!(!temp.exists() || fs::read_dir(&temp).unwrap().next().is_none());
 
     println!("ROUNDTRIP_PROGRESS:attachment-recovery");
@@ -358,7 +337,6 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
         })
         .collect();
     assert_eq!(matched.len(), 1);
-    let item_id = matched[0]["id"].as_str().unwrap();
     let folder_id = matched[0]["folderId"]
         .as_str()
         .expect("imported login should retain its KeePass group");
@@ -373,7 +351,6 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
         .expect("imported KeePass group should have a Vaultwarden folder")
         .to_string();
     assert_eq!(folder_name, "Synthetic live folder");
-    upload_synthetic_attachment(&bw, item_id, &temp);
 
     let items = bw_json(&bw, &["list", "items", "--raw"]);
     let items = items.as_array().unwrap();
@@ -408,13 +385,16 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
         })
         .unwrap();
     let attachments = matched["attachments"].as_array().unwrap();
-    assert_eq!(attachments.len(), 1);
-    assert_eq!(attachments[0]["fileName"], "handoff");
+    assert_eq!(attachments.len(), 2);
+    let source_attachment = attachments
+        .iter()
+        .find(|attachment| attachment["fileName"] == ATTACHMENT_NAME)
+        .unwrap();
     let downloaded = Command::new(&bw)
         .args([
             "get",
             "attachment",
-            attachments[0]["id"].as_str().unwrap(),
+            source_attachment["id"].as_str().unwrap(),
             "--itemid",
             matched["id"].as_str().unwrap(),
             "--raw",
@@ -423,6 +403,30 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
         .unwrap();
     assert!(downloaded.status.success());
     assert_eq!(downloaded.stdout, ATTACHMENT);
+    let history_attachment = attachments
+        .iter()
+        .find(|attachment| attachment["fileName"] == "keepass-history-1.json")
+        .unwrap();
+    let history = Command::new(&bw)
+        .args([
+            "get",
+            "attachment",
+            history_attachment["id"].as_str().unwrap(),
+            "--itemid",
+            matched["id"].as_str().unwrap(),
+            "--raw",
+        ])
+        .output()
+        .unwrap();
+    assert!(history.status.success());
+    let history: Value = serde_json::from_slice(&history.stdout).unwrap();
+    assert_eq!(history["schema_version"], 1);
+    assert_eq!(history["title"], TITLE);
+    assert!(
+        history["history"][0]
+            .to_string()
+            .contains("synthetic-previous-password")
+    );
 
     for populated in [false, true] {
         if populated {
@@ -485,9 +489,20 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
         assert_eq!(entries[0].get_password(), Some("synthetic-live-password"));
         assert_eq!(entries[0].get_url(), Some("https://example.invalid"));
         let restored_attachments: Vec<_> = entries[0].attachments_named().collect();
-        assert_eq!(restored_attachments.len(), 1);
-        assert_eq!(restored_attachments[0].0, "handoff");
-        assert_eq!(restored_attachments[0].1.get(), ATTACHMENT);
+        assert_eq!(restored_attachments.len(), 2);
+        let restored_source_attachment = restored_attachments
+            .iter()
+            .find(|(name, _)| *name == ATTACHMENT_NAME)
+            .unwrap();
+        assert_eq!(restored_source_attachment.1.get(), ATTACHMENT);
+        let restored_history = restored_attachments
+            .iter()
+            .find(|(name, _)| *name == "keepass-history-1.json")
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(restored_history.1.get()).unwrap()["schema_version"],
+            1
+        );
         let passkeys: Vec<_> = root_group
             .entries()
             .filter(|entry| entry.get_title() == Some("Synthetic supported passkey"))

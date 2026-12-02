@@ -44,8 +44,11 @@ are not backups and are not intended to be decrypted after the run completes.
 The Bitwarden CLI requires a path for KeePass XML imports. After an artifact's
 ciphertext signature is verified, the application decrypts and authenticates it
 in memory and streams it to the CLI through a named pipe. Forward KeePass
-attachment/history uploads are not currently supported; the CLI fails closed
-rather than expose a sensitive attachment name in a FIFO path.
+attachment/history uploads use the Bitwarden CLI's local `serve` API over a
+private Unix socket. Each payload is age-encrypted and signed in the run-scoped
+staging directory; its verified plaintext and original filename are sent only
+in memory over the socket. Opaque socket and artifact paths never contain
+attachment names.
 
 Vaultwarden export and attachment-download output is captured in memory and
 encrypted before it is staged.
@@ -128,7 +131,10 @@ attachment downloads stop if the URL is missing, cannot be verified, or points
 to a different server. This prevents an existing CLI login from silently
 sending secrets to, or reading secrets from, a stale server.
 
-`--bw-attachments` is a live mutation mode. `--bw-attachments --dry-run` is
+`--bw-attachments` is a live mutation mode, run separately after `--bw-cli`.
+It rejects missing or ambiguous item matches before uploading. The local
+Bitwarden API binds only to the private Unix socket, and each upload is checked
+against the returned filename metadata. `--bw-attachments --dry-run` is
 rejected before configuration or KeePass access. Reverse-backup dry runs may
 create encrypted temporary export artifacts, but do not write to Vaultwarden.
 

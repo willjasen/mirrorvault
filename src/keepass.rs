@@ -27,39 +27,58 @@ pub fn item_match_key(title: &str, username: &str, url: &str) -> String {
     serde_json::to_string(&vec![title, username, url]).unwrap_or_default()
 }
 
-pub fn collect_preserved_entries(database: &Database) -> Vec<PreservedEntry> {
-    fn visit(group: keepass::db::GroupRef<'_>, entries: &mut Vec<PreservedEntry>) {
+pub fn collect_preserved_entries(database: &Database) -> Result<Vec<PreservedEntry>> {
+    fn visit(group: keepass::db::GroupRef<'_>, entries: &mut Vec<PreservedEntry>) -> Result<()> {
         for entry in group.entries() {
             let attachments = entry
                 .attachments_named()
                 .map(|(name, attachment)| (name.to_string(), attachment.get().to_vec()))
                 .collect();
-            let history = entry.history.as_ref().and_then(|history| {
+            let history = if let Some(history) = entry.history.as_ref() {
                 let versions = history.get_entries();
                 if versions.is_empty() {
-                    return None;
-                }
-                let revisions = versions
-                    .iter()
-                    .map(|old| {
-                        serde_json::json!({
-                            "title": old.get_title(),
-                            "username": old.get_username(),
-                            "url": old.get_url(),
-                            "notes": old.fields.get(fields::NOTES),
-                            "password": old.get_password(),
-                            "last_modified": old.times.last_modification.map(|v| v.to_string()),
+                    None
+                } else {
+                    let revisions = versions
+                        .iter()
+                        .enumerate()
+                        .map(|(index, revision)| {
+                            let mut value = serde_json::to_value(revision)
+                                .context("could not serialize a KeePass history revision")?;
+                            let historical = entry
+                                .historical(index)
+                                .context("KeePass history revision was unavailable")?;
+                            let attachments = historical
+                                .attachments_named()
+                                .map(|(name, attachment)| {
+                                    serde_json::json!({
+                                        "file_name": name,
+                                        "content_base64": STANDARD.encode(attachment.get()),
+                                    })
+                                })
+                                .collect::<Vec<_>>();
+                            value
+                                .as_object_mut()
+                                .context("serialized KeePass history revision was not an object")?
+                                .insert(
+                                    "attachment_payloads".to_string(),
+                                    serde_json::json!(attachments),
+                                );
+                            Ok(value)
                         })
-                    })
-                    .collect::<Vec<_>>();
-                Some(
-                    serde_json::to_vec_pretty(&serde_json::json!({
-                        "title": entry.get_title(),
-                        "history": revisions,
-                    }))
-                    .unwrap_or_default(),
-                )
-            });
+                        .collect::<Result<Vec<_>>>()?;
+                    Some(
+                        serde_json::to_vec_pretty(&serde_json::json!({
+                            "schema_version": 1,
+                            "title": entry.get_title(),
+                            "history": revisions,
+                        }))
+                        .context("could not serialize KeePass entry history")?,
+                    )
+                }
+            } else {
+                None
+            };
             entries.push(PreservedEntry {
                 title: entry.get_title().unwrap_or("(untitled)").to_string(),
                 username: entry.get_username().unwrap_or("").to_string(),
@@ -69,12 +88,13 @@ pub fn collect_preserved_entries(database: &Database) -> Vec<PreservedEntry> {
             });
         }
         for child in group.groups() {
-            visit(child, entries);
+            visit(child, entries)?;
         }
+        Ok(())
     }
     let mut entries = Vec::new();
-    visit(database.root(), &mut entries);
-    entries
+    visit(database.root(), &mut entries)?;
+    Ok(entries)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1014,6 +1034,7 @@ mod tests {
             entry.set_unprotected(fields::USERNAME, "synthetic-user");
             entry.set_unprotected(fields::URL, "https://example.test");
             entry.set_protected(fields::PASSWORD, "previous-password");
+            entry.set_protected("Recovery answer", "previous-custom-value");
             entry.add_attachment(
                 "fixture.txt",
                 keepass::db::Value::unprotected(b"synthetic bytes".to_vec()),
@@ -1023,15 +1044,20 @@ mod tests {
             entry.set_protected(fields::PASSWORD, "current-password");
         });
 
-        let entries = collect_preserved_entries(&database);
+        let entries = collect_preserved_entries(&database).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].title, "Synthetic login");
         assert_eq!(entries[0].attachments.len(), 1);
         assert_eq!(entries[0].attachments[0].0, "fixture.txt");
         assert_eq!(entries[0].attachments[0].1, b"synthetic bytes");
         let history: Value = serde_json::from_slice(entries[0].history.as_ref().unwrap()).unwrap();
+        let history_entry = history["history"][0].to_string();
         assert_eq!(history["title"], "Synthetic login");
-        assert_eq!(history["history"][0]["password"], "previous-password");
+        assert!(history_entry.contains("previous-password"));
+        assert!(history_entry.contains("Recovery answer"));
+        assert!(history_entry.contains("previous-custom-value"));
+        assert!(history_entry.contains("fixture.txt"));
+        assert!(history_entry.contains(&STANDARD.encode(b"synthetic bytes")));
     }
 
     #[test]
