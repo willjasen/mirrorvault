@@ -104,7 +104,7 @@ fn fixture_private_key_pem() -> String {
 
 #[test]
 #[ignore = "requires a disposable local HTTPS Vaultwarden instance and unlocked Bitwarden CLI"]
-fn rust_live_round_trip_import_and_preserve_destinations() {
+fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed_attachments() {
     let url = std::env::var("VAULTWARDEN_TEST_URL").unwrap_or_default();
     require(&url);
     let bw = std::env::var("BW_CLI").unwrap_or_else(|_| "bw".to_string());
@@ -115,15 +115,20 @@ fn rust_live_round_trip_import_and_preserve_destinations() {
     let mut database = Database::new();
     {
         let mut root = database.root_mut();
-        let mut entry = root.add_entry();
+        let mut folder = root.add_group();
+        folder.name = "Synthetic live folder".into();
+        let mut entry = folder.add_entry();
         entry.set_unprotected(fields::TITLE, TITLE);
         entry.set_unprotected(fields::USERNAME, USERNAME);
-        entry.set_protected(fields::PASSWORD, "synthetic-live-password");
+        entry.set_protected(fields::PASSWORD, "synthetic-previous-password");
         entry.set_unprotected(fields::URL, "https://example.invalid");
         entry.add_attachment(
             "opaque-synthetic-attachment",
             keepass::db::Value::protected(ATTACHMENT.to_vec()),
         );
+        entry.edit_tracking(|entry| {
+            entry.set_protected(fields::PASSWORD, "synthetic-live-password");
+        });
     }
     save_database(&source, &mut database);
 
@@ -145,6 +150,27 @@ fn rust_live_round_trip_import_and_preserve_destinations() {
         test_config_identity(),
     )
     .unwrap();
+
+    let output = run(
+        &[
+            "--dry-run",
+            "--config-file",
+            config.to_str().unwrap(),
+            "--db",
+            source.to_str().unwrap(),
+            "--password",
+            PASSWORD,
+        ],
+        &bw,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["databases"][0]["summary"]["with_attachments"], 1);
+    assert_eq!(report["databases"][0]["summary"]["with_history"], 1);
 
     let supported_passkey_source = root.path().join("supported-passkey.kdbx");
     let mut supported_passkey_database = Database::new();
@@ -303,6 +329,33 @@ fn rust_live_round_trip_import_and_preserve_destinations() {
     assert!(!temp.exists() || fs::read_dir(&temp).unwrap().next().is_none());
 
     let items = bw_json(&bw, &["list", "items", "--raw"]);
+    let imported_items = items.as_array().unwrap();
+    let matched: Vec<&Value> = imported_items
+        .iter()
+        .filter(|item| {
+            item.get("name").and_then(Value::as_str) == Some(TITLE)
+                && item.pointer("/login/username").and_then(Value::as_str) == Some(USERNAME)
+        })
+        .collect();
+    assert_eq!(matched.len(), 1);
+    let item_id = matched[0]["id"].as_str().unwrap();
+    let folder_id = matched[0]["folderId"]
+        .as_str()
+        .expect("imported login should retain its KeePass group");
+    let folders = bw_json(&bw, &["list", "folders", "--raw"]);
+    let folder_name = folders
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|folder| folder.get("id").and_then(Value::as_str) == Some(folder_id))
+        .and_then(|folder| folder.get("name"))
+        .and_then(Value::as_str)
+        .expect("imported KeePass group should have a Vaultwarden folder")
+        .to_string();
+    assert_eq!(folder_name, "Synthetic live folder");
+    upload_synthetic_attachment(&bw, item_id, &temp);
+
+    let items = bw_json(&bw, &["list", "items", "--raw"]);
     let items = items.as_array().unwrap();
     let matched: Vec<&Value> = items
         .iter()
@@ -324,8 +377,6 @@ fn rust_live_round_trip_import_and_preserve_destinations() {
             .and_then(Value::as_str),
         Some("https://example.invalid")
     );
-    let item_id = matched[0]["id"].as_str().unwrap();
-    upload_synthetic_attachment(&bw, item_id, root.path());
     let items = bw_json(&bw, &["list", "items", "--raw"]);
     let matched = items
         .as_array()
@@ -397,7 +448,11 @@ fn rust_live_round_trip_import_and_preserve_destinations() {
         assert!(backup.exists());
         let restored = mirrorvault::keepass::open_database(&backup, BACKUP_PASSWORD, None).unwrap();
         let root_group = restored.root();
-        let entries: Vec<_> = root_group
+        let restored_folder = root_group
+            .groups()
+            .find(|group| group.name == folder_name)
+            .expect("Vaultwarden folder should map back to a KeePass group");
+        let entries: Vec<_> = restored_folder
             .entries()
             .filter(|entry| entry.get_title() == Some(TITLE))
             .collect();

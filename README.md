@@ -72,13 +72,14 @@ scripts/test_docker_roundtrip
 ```
 
 The Docker test provisions Vaultwarden, creates a disposable account, and runs
-the Rust live integration test. The test verifies KeePass import, password and
-URL fields, fail-closed attachment-upload refusal, reverse backups for empty and
-populated destinations, byte-for-byte preservation of existing destination
-databases, and fail-closed passkey rejection. Its synthetic reverse-backup
-attachment is uploaded through an opaque FIFO to verify download and restoration;
-it does not claim that Rust can yet preserve KeePass attachment names on upload.
-It does not verify usable passkey transfer or WebAuthn sign-in.
+the Rust live integration test. The test verifies KeePass login/folder import,
+dry-run history and attachment summaries, fail-closed attachment-upload refusal,
+reverse backups for empty and populated destinations, byte-for-byte preservation
+of existing destination databases, supported P-256 passkey import, and
+fail-closed rejection of unsupported passkey formats. Its synthetic
+reverse-backup attachment is uploaded through an opaque FIFO to verify download
+and restoration; it does not claim that Rust can yet preserve KeePass attachment
+names on upload, and it does not verify WebAuthn sign-in.
 
 This builds the Rust CLI/test runner, starts a disposable Vaultwarden instance,
 creates a random test-only account, and configures trusted local HTTPS automatically.
@@ -112,10 +113,12 @@ cargo test --test live_round_trip -- --ignored --nocapture
 
 The test creates only synthetic KeePass entries and attachments, imports through
 Rust `--bw-cli`, confirms `--bw-attachments` fails closed without changing the
-vault, and performs both empty and populated-database reverse backups. It uses
-an opaque FIFO to add a synthetic attachment for reverse-download coverage.
-It refuses non-local HTTPS targets and never replaces an existing destination
-database. Passkey entries are intentionally rejected.
+vault, verifies dry-run history/attachment summaries and folder assignment, and
+performs both empty and populated-database reverse backups. It uses an opaque FIFO
+to add a synthetic attachment for reverse-download coverage. It refuses non-local
+HTTPS targets and never replaces an existing destination database. Passkey entries
+also include supported P-256 import and fail-closed rejection of unsupported
+formats; the test does not verify WebAuthn sign-in.
 
 Rust runs report `run_started`, `run_completed`, or `run_failed` as JSON Lines on
 stderr. These events contain only the workflow mode, timing, dry-run state, and
