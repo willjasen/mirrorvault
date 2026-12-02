@@ -1,0 +1,46 @@
+services:
+  web:
+    build:
+      context: .
+    init: true
+    read_only: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      BITWARDENCLI_APPDATA_DIR: /state
+      MIRRORVAULT_OUTPUT_DIR: /exports
+      MIRRORVAULT_TEMP_DIR: /run/mirrorvault/temp
+      MIRRORVAULT_KEY_DIR: /run/mirrorvault/keys
+      MIRRORVAULT_PUBLIC_PORT: "${WEB_PORT:-8765}"
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8765}:8765"
+    volumes:
+      - type: bind
+        source: "${KEEPASS_DATA_DIR:-./data}"
+        target: /data
+        read_only: true
+      - type: bind
+        source: "${BACKUP_DIR:-./exports}"
+        target: /exports
+    tmpfs:
+      - /state:rw,noexec,nosuid,size=256m
+      - /run/mirrorvault:rw,noexec,nosuid,size=1g
+      - /tmp:rw,noexec,nosuid,size=64m
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/', timeout=3).read(1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: "${MIRRORVAULT_SUBNET:-10.251.43.0/24}"
+

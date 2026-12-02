@@ -166,6 +166,63 @@ staging, named-pipe handoffs, and data-at-rest boundaries. See
 [SIGNING.md](SIGNING.md) for the P-256 key lifecycle, generated signatures,
 verification order, and intended security properties.
 
+## Local web interface
+
+An optional browser interface is available for running the existing workflows:
+
+```bash
+python scripts/web_frontend.py
+```
+
+Open the loopback URL printed by the command. The server binds only to
+`127.0.0.1`; it does not expose a network service. Form values are submitted
+to the Rust CLI over stdin and are not saved as browser settings or a config
+file. The interface does not persist run logs. Existing encrypted temporary
+staging and cleanup remain in effect. Live imports and backups require explicit
+confirmation, and the same CLI safety checks still apply.
+Running the interface locally requires the Rust toolchain; Compose builds the
+Rust CLI into its image.
+The Technical details tab describes the architecture, workflows, security
+boundaries, and container storage.
+
+The KeePass-to-Vaultwarden dry run inspects the selected KeePass database
+without connecting to Vaultwarden. Vaultwarden-to-KeePass operations use the
+local Bitwarden CLI session (or the optional master password entered for that
+run). Stop the interface with Ctrl-C when finished.
+
+### Docker Compose
+
+Docker Compose is available for running the Rust CLI-backed interface in a container.
+Set the input directory to the host folder containing the source KDBX files;
+it is mounted read-only at `/data`. The backup directory is mounted at
+`/exports` and is the only persistent workflow output.
+
+```bash
+mkdir -p data exports
+PUID="$(id -u)" PGID="$(id -g)" docker compose up --build
+```
+
+By default the service mounts `./data` and `./exports`. To use another source
+folder, run `KEEPASS_DATA_DIR=/path/to/keepass-files docker compose up`. Enter
+KDBX paths as container paths such as `/data/source.kdbx`; backups are written
+to `/exports`. The web port is published only on host loopback.
+If that subnet conflicts with another local network, set
+`MIRRORVAULT_SUBNET` to an unused private IPv4 subnet before starting Compose.
+
+For live Vaultwarden operations, configure and log into the Bitwarden CLI in
+the running container:
+
+```bash
+docker compose exec --user "$(id -u):$(id -g)" web bw config server https://vault.example.com
+docker compose exec --user "$(id -u):$(id -g)" web bw login --apikey
+```
+
+The CLI state, encrypted staging files, and temporary signing keys live in
+container memory and are cleared when the container stops. Configure and log
+into the CLI again after a restart. The interface accepts the Vaultwarden
+master password for an individual run when needed to unlock the CLI; it is not
+saved.
+
 ## Temp data security
 
 Sensitive intermediate data is not intentionally stored on disk in plaintext.

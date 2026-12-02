@@ -6,8 +6,6 @@ REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 
 cd "$REPO_ROOT"
 
-if [ ! -x target/release/mirrorvault ] || [ Cargo.toml -nt target/release/mirrorvault ]; then
-    cargo build --release
-fi
+cargo build --release --locked
 
 exec target/release/mirrorvault "$@"
