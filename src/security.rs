@@ -1,4 +1,11 @@
 use anyhow::{Context, Result, bail};
+use p256::ecdsa::{
+    Signature, SigningKey, VerifyingKey,
+    signature::{Signer, Verifier},
+};
+use p256::elliptic_curve::zeroize::Zeroizing;
+use p256::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePublicKey, LineEnding};
+use rand_core::OsRng;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -257,49 +264,61 @@ fn run_with_fifo_timeout(
     bail!("secure named-pipe handoffs are only supported on Unix")
 }
 
-fn ensure_signing_keys(key_dir: &Path) -> Result<(PathBuf, PathBuf)> {
-    fs::create_dir_all(key_dir)?;
+fn signing_keys(key_dir: &Path, create: bool) -> Result<(SigningKey, VerifyingKey)> {
+    let private = key_dir.join("p256-signing-private.pem");
+    let public = key_dir.join("p256-signing-public.pem");
+    if create && !private.try_exists()? && !public.try_exists()? {
+        fs::create_dir_all(key_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(key_dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let secret = p256::SecretKey::random(&mut OsRng);
+        let private_pem = secret.to_sec1_pem(LineEnding::LF)?;
+        let public_pem = secret.public_key().to_public_key_pem(LineEnding::LF)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(&private)
+            .context("could not create signing private key")?
+            .write_all(private_pem.as_bytes())
+            .context("could not write signing private key")?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&public)
+            .context("could not create signing public key")?
+            .write_all(public_pem.as_bytes())
+            .context("could not write signing public key")?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(key_dir, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o600))
+            .context("could not secure signing private key")?;
     }
-    let private = key_dir.join("p256-signing-private.pem");
-    let public = key_dir.join("p256-signing-public.pem");
-    if !private.exists() {
-        let status = Command::new("openssl")
-            .args([
-                "ecparam",
-                "-name",
-                "prime256v1",
-                "-genkey",
-                "-noout",
-                "-out",
-            ])
-            .arg(&private)
-            .status()?;
-        if !status.success() {
-            bail!("openssl key generation failed");
-        }
+    let private_pem =
+        Zeroizing::new(fs::read_to_string(&private).context("could not read signing private key")?);
+    let secret = if private_pem.starts_with("-----BEGIN EC PRIVATE KEY-----") {
+        p256::SecretKey::from_sec1_pem(&private_pem).context("invalid P-256 signing private key")?
+    } else {
+        p256::SecretKey::from_pkcs8_pem(&private_pem)
+            .context("invalid P-256 signing private key")?
+    };
+    let public_pem = fs::read_to_string(&public).context("could not read signing public key")?;
+    let public = p256::PublicKey::from_public_key_pem(&public_pem)
+        .context("invalid P-256 signing public key")?;
+    if secret.public_key() != public {
+        bail!("signing private and public keys do not match");
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&private, fs::Permissions::from_mode(0o600))?;
-    }
-    if !public.exists() {
-        let status = Command::new("openssl")
-            .args(["ec", "-in"])
-            .arg(&private)
-            .arg("-pubout")
-            .arg("-out")
-            .arg(&public)
-            .status()?;
-        if !status.success() {
-            bail!("openssl public key generation failed");
-        }
-    }
-    Ok((private, public))
+    Ok((SigningKey::from(secret), VerifyingKey::from(public)))
 }
 
 pub fn encrypt_bytes(data: &[u8], encrypted_path: &Path, recipient: &str) -> Result<()> {
@@ -338,34 +357,26 @@ fn decrypt_file(encrypted_path: &Path, identity: &str) -> Result<Vec<u8>> {
 }
 
 pub fn sign_file(path: &Path, key_dir: &Path) -> Result<()> {
-    let (private, _) = ensure_signing_keys(key_dir)?;
-    let signature: PathBuf = path.with_added_extension("sig");
-    let status = Command::new("openssl")
-        .args(["dgst", "-sha256", "-sign"])
-        .arg(&private)
-        .arg("-out")
-        .arg(&signature)
-        .arg(path)
-        .status()?;
-    if !status.success() {
-        bail!("openssl signing failed");
-    }
+    let (private, _) = signing_keys(key_dir, true)?;
+    let data = fs::read(path).context("could not read encrypted artifact for signing")?;
+    let signature: Signature = private.sign(&data);
+    fs::write(
+        path.with_added_extension("sig"),
+        signature.to_der().as_bytes(),
+    )
+    .context("could not write artifact signature")?;
     Ok(())
 }
 
 pub fn verify_signature(path: &Path, key_dir: &Path) -> Result<()> {
-    let (_, public) = ensure_signing_keys(key_dir)?;
-    let signature: PathBuf = path.with_added_extension("sig");
-    let output = Command::new("openssl")
-        .args(["dgst", "-sha256", "-verify"])
-        .arg(&public)
-        .arg("-signature")
-        .arg(&signature)
-        .arg(path)
-        .output()?;
-    if !output.status.success() {
-        bail!("openssl signature verification failed");
-    }
+    let (_, public) = signing_keys(key_dir, false)?;
+    let data = fs::read(path).context("could not read encrypted artifact for verification")?;
+    let signature =
+        fs::read(path.with_added_extension("sig")).context("could not read artifact signature")?;
+    let signature = Signature::from_der(&signature).context("invalid artifact signature")?;
+    public
+        .verify(&data, &signature)
+        .context("signature verification failed")?;
     Ok(())
 }
 
@@ -542,9 +553,6 @@ mod tests {
 
     #[test]
     fn modified_signed_artifact_is_rejected_before_decryption() {
-        if !command_exists("openssl") {
-            return;
-        }
         let staging = tempfile::tempdir().unwrap();
         let key_dir = staging.path().join("keys");
         let artifact = staging.path().join("opaque.age");
@@ -566,5 +574,146 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn signing_rejects_missing_malformed_and_mismatched_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let key_dir = root.path().join("keys");
+        let artifact = root.path().join("artifact.age");
+        fs::write(&artifact, b"synthetic ciphertext").unwrap();
+
+        assert!(verify_signature(&artifact, &key_dir).is_err());
+        assert!(!key_dir.exists());
+        sign_file(&artifact, &key_dir).unwrap();
+        verify_signature(&artifact, &key_dir).unwrap();
+        let private = key_dir.join("p256-signing-private.pem");
+        let public = key_dir.join("p256-signing-public.pem");
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o644)).unwrap();
+        sign_file(&artifact, &key_dir).unwrap();
+        assert_eq!(
+            fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let original_public = fs::read(&public).unwrap();
+        let other_dir = root.path().join("other-keys");
+        sign_file(&artifact, &other_dir).unwrap();
+        fs::copy(other_dir.join("p256-signing-public.pem"), &public).unwrap();
+        assert!(sign_file(&artifact, &key_dir).is_err());
+        assert!(verify_signature(&artifact, &key_dir).is_err());
+
+        fs::write(&public, b"invalid public key").unwrap();
+        assert!(verify_signature(&artifact, &key_dir).is_err());
+        fs::remove_file(&public).unwrap();
+        assert!(sign_file(&artifact, &key_dir).is_err());
+        assert!(verify_signature(&artifact, &key_dir).is_err());
+        assert!(!public.exists());
+        fs::write(&public, original_public).unwrap();
+        fs::write(&private, b"invalid private key").unwrap();
+        assert!(sign_file(&artifact, &key_dir).is_err());
+        assert!(verify_signature(&artifact, &key_dir).is_err());
+        fs::remove_file(&private).unwrap();
+        assert!(sign_file(&artifact, &key_dir).is_err());
+        assert!(verify_signature(&artifact, &key_dir).is_err());
+        assert!(!private.exists());
+    }
+
+    #[test]
+    fn signing_rejects_missing_and_invalid_signatures() {
+        let root = tempfile::tempdir().unwrap();
+        let key_dir = root.path().join("keys");
+        let artifact = root.path().join("artifact.age");
+        fs::write(&artifact, b"synthetic ciphertext").unwrap();
+        sign_file(&artifact, &key_dir).unwrap();
+        let signature = artifact.with_added_extension("sig");
+        fs::remove_file(&signature).unwrap();
+        assert!(verify_signature(&artifact, &key_dir).is_err());
+        fs::write(&signature, b"not a DER signature").unwrap();
+        assert!(verify_signature(&artifact, &key_dir).is_err());
+    }
+
+    #[test]
+    fn openssl_and_rust_signatures_are_interoperable() {
+        if !command_exists("openssl") {
+            eprintln!("OpenSSL unavailable; skipping interoperability test");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let artifact = root.path().join("artifact.age");
+        let key_dir = root.path().join("keys");
+        let private = key_dir.join("p256-signing-private.pem");
+        let public = key_dir.join("p256-signing-public.pem");
+        fs::write(&artifact, b"synthetic ciphertext").unwrap();
+
+        // Check a Rust-generated SEC1 key and DER signature with OpenSSL.
+        sign_file(&artifact, &key_dir).unwrap();
+        let output = Command::new("openssl")
+            .args(["dgst", "-sha256", "-verify"])
+            .arg(&public)
+            .arg("-signature")
+            .arg(artifact.with_added_extension("sig"))
+            .arg(&artifact)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+
+        // Generate the traditional OpenSSL key format without a plaintext key handoff.
+        let generated = Command::new("openssl")
+            .args(["ecparam", "-name", "prime256v1", "-genkey", "-noout"])
+            .output()
+            .unwrap();
+        assert!(generated.status.success());
+        let mut derive = Command::new("openssl")
+            .args(["ec", "-pubout"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write_child_stdin(&mut derive, &generated.stdout, "could not provide test key").unwrap();
+        let derived = derive.wait_with_output().unwrap();
+        assert!(derived.status.success());
+        fs::write(&private, &generated.stdout).unwrap();
+        fs::write(&public, &derived.stdout).unwrap();
+
+        let signed = Command::new("openssl")
+            .args(["dgst", "-sha256", "-sign"])
+            .arg(&private)
+            .arg(&artifact)
+            .output()
+            .unwrap();
+        assert!(signed.status.success());
+        fs::write(artifact.with_added_extension("sig"), signed.stdout).unwrap();
+        verify_signature(&artifact, &key_dir).unwrap();
+        sign_file(&artifact, &key_dir).unwrap();
+        let checked = Command::new("openssl")
+            .args(["dgst", "-sha256", "-verify"])
+            .arg(&public)
+            .arg("-signature")
+            .arg(artifact.with_added_extension("sig"))
+            .arg(&artifact)
+            .output()
+            .unwrap();
+        assert!(checked.status.success());
+
+        let mut convert = Command::new("openssl")
+            .args(["pkcs8", "-topk8", "-nocrypt"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write_child_stdin(
+            &mut convert,
+            &generated.stdout,
+            "could not provide test key",
+        )
+        .unwrap();
+        let pkcs8 = convert.wait_with_output().unwrap();
+        assert!(pkcs8.status.success());
+        fs::write(&private, &pkcs8.stdout).unwrap();
+        sign_file(&artifact, &key_dir).unwrap();
+        verify_signature(&artifact, &key_dir).unwrap();
     }
 }
