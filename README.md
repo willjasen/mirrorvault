@@ -26,6 +26,18 @@ CLI currently supports KeePass-to-Vaultwarden reports, `--bw-cli` imports,
 `--bw-attachments`, and an experimental reverse backup workflow. Direct API
 imports remain Python-only.
 
+Rust `--bw-cli` serializes the opened database directly to KeePass XML in
+memory; it does not require `keepassxc-cli`. It preserves nested group names
+as folders and entry string fields, including custom and protected fields.
+Bitwarden imports each entry as a login. KeePass history and binary attachments
+are not part of this XML importer and remain available through the separate
+`--bw-attachments` pass. The XML importer also omits group notes, tags,
+Auto-Type settings, custom metadata, override URLs, icons/colors, expiration
+state, and timestamps. The Rust serializer rejects unsupported group/entry
+metadata it can detect, as well as empty field names, whitespace-only values,
+and characters that cannot be represented in XML, before contacting the
+Bitwarden CLI.
+
 The experimental Rust `--vaultwarden-to-keepass` workflow needs further
 security and reliability work before production use. KeePass attachment and
 history synchronization is available through `--bw-attachments`. The Python
@@ -147,8 +159,10 @@ python -m pip install -r requirements.txt
 install -m 600 sample.config.json config.json
 ```
 
-Also install the command-line tools listed in `requirements.txt`: `age` with
-`age-keygen -pq` support, `openssl`, `bw`, and `keepassxc-cli`.
+Also install the command-line tools used by the workflows: `age` with
+`age-keygen -pq` support, `openssl`, and `bw`. The legacy Python import
+workflow additionally requires `keepassxc-cli`; the Rust `--bw-cli` workflow
+does not.
 
 Then fill in your `config.json` values or pass CLI flags directly. Shared
 Vaultwarden settings live under `global`; each entry in `keepass_databases`
@@ -265,10 +279,11 @@ bw unlock --raw
   --bw-cli
 ```
 
-The script exports the KDBX through `keepassxc-cli` and immediately passes the
-XML to `bw import keepass2xml --organizationid ...`. Vaultwarden receives the
+The legacy Python script exports the KDBX through `keepassxc-cli`; the Rust
+CLI generates equivalent supported KeePass XML itself. Both immediately pass
+it to `bw import keepass2xml --organizationid ...`. Vaultwarden receives the
 Bitwarden-encrypted records; no plaintext cipher POST is used. Before the
-handoff, the script confirms that `bw status` reports the same server as
+handoff, the workflow confirms that `bw status` reports the same server as
 `vaultwarden_url`. The CLI session key is intentionally not stored in the
 repository. For a noninteractive shell, export it explicitly:
 

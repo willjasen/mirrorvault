@@ -253,57 +253,23 @@ fn find_bw_org_id(name: &str, organizations: &[Value]) -> Option<String> {
     })
 }
 
-fn import_with_bw(
-    source: &SourceDatabase,
-    url: &str,
+fn import_keepass_xml_with_bw(
+    xml: &str,
     bw: &str,
+    organization_id: Option<&str>,
     temp_dir: &Path,
     key_dir: &Path,
-) -> Result<Option<String>> {
-    require_no_passkeys(&source.path, &source.password, source.key_file.as_deref())?;
-    if !security::command_exists(bw) {
-        bail!(
-            "Bitwarden CLI not found. Install it, configure the Vaultwarden server, unlock it, then rerun with --bw-cli."
-        );
-    }
-    configure_bw_server(url, bw)?;
-    if !security::command_exists("keepassxc-cli") {
-        bail!("keepassxc-cli is required for the supported encrypted import path.");
-    }
-    let org_id = resolve_bw_org_id(
-        source.organization_name.as_deref(),
-        source.organization_id.as_deref(),
-        bw,
-    )?;
+) -> Result<()> {
     with_private_staging_dir(temp_dir, |run_dir| {
         let (identity, recipient) = security::generate_age_identity()?;
         let xml_path = run_dir.join("keepass.xml.age");
-        let mut export = Command::new("keepassxc-cli");
-        export.arg("export").arg("-q");
-        if let Some(key_file) = source.key_file.as_deref() {
-            export.args(["-k"]).arg(key_file);
-        }
-        export.args(["-f", "xml"]).arg(&source.path);
-        export.stdin(std::process::Stdio::piped());
-        export.stdout(std::process::Stdio::piped());
-        export.stderr(std::process::Stdio::piped());
-        let mut child = export.spawn()?;
-        security::write_child_stdin(
-            &mut child,
-            format!("{}\n", source.password).as_bytes(),
-            "failed to provide KeePass password",
-        )?;
-        let output = child.wait_with_output()?;
-        if !output.status.success() {
-            bail!("KeePassXC export failed.");
-        }
-        security::encrypt_bytes(&output.stdout, &xml_path, &recipient)?;
+        security::encrypt_bytes(xml.as_bytes(), &xml_path, &recipient)?;
         security::sign_file(&xml_path, key_dir)?;
         let decrypted = security::decrypt_verified_file(&xml_path, &identity, key_dir)?;
         let mut command = vec![bw.to_string(), "import".to_string()];
-        if let Some(org_id) = org_id.as_deref() {
+        if let Some(organization_id) = organization_id {
             command.push("--organizationid".to_string());
-            command.push(org_id.to_string());
+            command.push(organization_id.to_string());
         }
         command.push("keepass2xml".to_string());
         command.push("{fifo}".to_string());
@@ -317,8 +283,34 @@ fn import_with_bw(
         {
             bail!("Bitwarden CLI sync failed after import.");
         }
-        Ok(org_id)
+        Ok(())
     })
+}
+
+fn import_with_bw(
+    source: &SourceDatabase,
+    url: &str,
+    bw: &str,
+    temp_dir: &Path,
+    key_dir: &Path,
+) -> Result<Option<String>> {
+    let database =
+        keepass::open_database(&source.path, &source.password, source.key_file.as_deref())?;
+    refuse_passkeys(&database)?;
+    let xml = keepass::bitwarden_keepass_xml(&database)?;
+    if !security::command_exists(bw) {
+        bail!(
+            "Bitwarden CLI not found. Install it, configure the Vaultwarden server, unlock it, then rerun with --bw-cli."
+        );
+    }
+    configure_bw_server(url, bw)?;
+    let org_id = resolve_bw_org_id(
+        source.organization_name.as_deref(),
+        source.organization_id.as_deref(),
+        bw,
+    )?;
+    import_keepass_xml_with_bw(&xml, bw, org_id.as_deref(), temp_dir, key_dir)?;
+    Ok(org_id)
 }
 
 fn source_databases(
@@ -1175,6 +1167,48 @@ mod tests {
             assert_eq!(result.is_err(), fail);
             assert!(!staging_path.unwrap().exists());
         }
+    }
+
+    #[test]
+    #[ignore = "requires age with post-quantum support and openssl"]
+    fn keepass_xml_is_encrypted_in_staging_and_streamed_without_plaintext_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let bw = root.path().join("mock-bw");
+        std::fs::write(
+            &bw,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = sync ]; then exit 0; fi
+[ "$1" = import ] && [ "$2" = keepass2xml ] || exit 2
+fifo=$3
+run_dir=$(dirname "$(dirname "$fifo")")
+test -f "$run_dir/keepass.xml.age"
+test -f "$run_dir/keepass.xml.age.sig"
+test ! -e "$run_dir/keepass.xml"
+xml=$(cat "$fifo")
+case "$xml" in
+  *'<Key>Title</Key><Value>Synthetic &amp; title</Value>'*) exit 0 ;;
+  *) exit 3 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bw, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut database = Database::new();
+        database.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Synthetic & title");
+            entry.set_protected(fields::PASSWORD, "synthetic-secret");
+        });
+        let xml = keepass::bitwarden_keepass_xml(&database).unwrap();
+        let temp_dir = root.path().join("temp");
+        let key_dir = root.path().join("keys");
+
+        import_keepass_xml_with_bw(&xml, bw.to_str().unwrap(), None, &temp_dir, &key_dir).unwrap();
+
+        assert_eq!(std::fs::read_dir(temp_dir).unwrap().count(), 0);
     }
 
     #[test]

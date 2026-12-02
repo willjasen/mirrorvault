@@ -149,6 +149,113 @@ pub fn count_passkeys(database: &Database) -> usize {
     count
 }
 
+pub fn bitwarden_keepass_xml(database: &Database) -> Result<String> {
+    fn xml_text(value: &str) -> Result<String> {
+        let mut escaped = String::with_capacity(value.len());
+        for character in value.chars() {
+            match character {
+                '\t'
+                | '\n'
+                | '\r'
+                | '\u{20}'..='\u{D7FF}'
+                | '\u{E000}'..='\u{FFFD}'
+                | '\u{10000}'..='\u{10FFFF}' => match character {
+                    '&' => escaped.push_str("&amp;"),
+                    '<' => escaped.push_str("&lt;"),
+                    '>' => escaped.push_str("&gt;"),
+                    '"' => escaped.push_str("&quot;"),
+                    '\'' => escaped.push_str("&apos;"),
+                    _ => escaped.push(character),
+                },
+                _ => bail!("KeePass data contains a character that cannot be represented in XML."),
+            }
+        }
+        Ok(escaped)
+    }
+
+    fn append_entry(entry: keepass::db::EntryRef<'_>, output: &mut String) -> Result<()> {
+        if !entry.tags.is_empty()
+            || !entry.custom_data.is_empty()
+            || entry.autotype.is_some()
+            || entry.override_url.is_some()
+            || entry.foreground_color.is_some()
+            || entry.background_color.is_some()
+            || entry.icon().is_some()
+            || entry.times.expires == Some(true)
+        {
+            bail!(
+                "KeePass entry metadata beyond string fields is not supported by the Bitwarden KeePass XML importer."
+            );
+        }
+
+        output.push_str("<Entry>");
+        let mut fields = entry.fields.iter().collect::<Vec<_>>();
+        fields.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        for (name, field_value) in fields {
+            let value = field_value.get();
+            if name.trim().is_empty() {
+                bail!("The Bitwarden KeePass XML importer cannot preserve empty field names.");
+            }
+            if value.is_empty() {
+                continue;
+            }
+            if value.trim().is_empty() {
+                bail!(
+                    "The Bitwarden KeePass XML importer cannot preserve whitespace-only field values."
+                );
+            }
+            output.push_str("<String><Key>");
+            output.push_str(&xml_text(name)?);
+            output.push_str("</Key><Value");
+            if field_value.is_protected() {
+                output.push_str(" ProtectInMemory=\"True\"");
+            }
+            output.push('>');
+            output.push_str(&xml_text(value)?);
+            output.push_str("</Value></String>");
+        }
+        output.push_str("</Entry>");
+        Ok(())
+    }
+
+    fn append_group(group: keepass::db::GroupRef<'_>, output: &mut String) -> Result<()> {
+        if group
+            .notes
+            .as_deref()
+            .is_some_and(|notes| !notes.is_empty())
+            || !group.tags.is_empty()
+            || !group.custom_data.is_empty()
+            || group.icon().is_some()
+            || group.default_autotype_sequence.is_some()
+            || group.enable_autotype.is_some()
+            || group.enable_searching.is_some()
+            || group.times.expires == Some(true)
+        {
+            bail!(
+                "KeePass group metadata beyond its name is not supported by the Bitwarden KeePass XML importer."
+            );
+        }
+
+        output.push_str("<Group><Name>");
+        output.push_str(&xml_text(&group.name)?);
+        output.push_str("</Name>");
+        for entry in group.entries() {
+            append_entry(entry, output)?;
+        }
+        for child in group.groups() {
+            append_group(child, output)?;
+        }
+        output.push_str("</Group>");
+        Ok(())
+    }
+
+    let mut xml =
+        String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><KeePassFile><Meta/><Root>");
+    append_group(database.root(), &mut xml)?;
+    xml.push_str("</Root></KeePassFile>");
+    Ok(xml)
+}
+
 pub fn summarize_database(
     path: &Path,
     password: &str,
@@ -662,6 +769,114 @@ mod tests {
         let history: Value = serde_json::from_slice(entries[0].history.as_ref().unwrap()).unwrap();
         assert_eq!(history["title"], "Synthetic login");
         assert_eq!(history["history"][0]["password"], "previous-password");
+    }
+
+    #[test]
+    fn bitwarden_xml_preserves_nested_groups_unicode_and_entry_fields() {
+        let mut database = keepass::Database::new();
+        let mut root = database.root_mut();
+        let mut group = root.add_group();
+        group.name = "Travel & Tools".to_string();
+        let mut nested = group.add_group();
+        nested.name = "日本語".to_string();
+        let mut entry = nested.add_entry();
+        entry.edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Café <login>");
+            entry.set_unprotected(fields::USERNAME, "person@example.test");
+            entry.set_protected(fields::PASSWORD, "synthetic & secret");
+            entry.set_unprotected(fields::URL, "https://example.test/?first=1&second=2");
+            entry.set_unprotected(fields::NOTES, "first line\nsecond line");
+            entry.set_protected("Recovery & details", "秘密 <answer> & more");
+        });
+
+        let xml = bitwarden_keepass_xml(&database).unwrap();
+        assert!(xml.contains("<Name>Travel &amp; Tools</Name>"));
+        assert!(xml.contains("<Name>日本語</Name>"));
+        assert!(xml.contains("<Key>Title</Key><Value>Café &lt;login&gt;</Value>"));
+        assert!(xml.contains(
+            "<Key>Password</Key><Value ProtectInMemory=\"True\">synthetic &amp; secret</Value>"
+        ));
+        assert!(xml.contains(
+            "<Key>Recovery &amp; details</Key><Value ProtectInMemory=\"True\">秘密 &lt;answer&gt; &amp; more</Value>"
+        ));
+        assert!(xml.contains("<Key>Notes</Key><Value>first line\nsecond line</Value>"));
+        assert!(xml.contains("https://example.test/?first=1&amp;second=2"));
+    }
+
+    #[test]
+    fn bitwarden_xml_excludes_history_and_attachments_for_the_separate_preservation_pass() {
+        let mut database = keepass::Database::new();
+        let mut root = database.root_mut();
+        let mut entry = root.add_entry();
+        entry.edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Synthetic login");
+            entry.set_protected(fields::PASSWORD, "synthetic-history-password");
+            entry.add_attachment(
+                "synthetic-attachment-name",
+                KeePassValue::unprotected(b"synthetic attachment content".to_vec()),
+            );
+        });
+        entry.edit_tracking(|entry| {
+            entry.set_protected(fields::PASSWORD, "synthetic-current-password");
+        });
+
+        let xml = bitwarden_keepass_xml(&database).unwrap();
+        assert!(xml.contains("synthetic-current-password"));
+        assert!(!xml.contains("synthetic-history-password"));
+        assert!(!xml.contains("synthetic-attachment-name"));
+        assert!(!xml.contains("synthetic attachment content"));
+    }
+
+    #[test]
+    fn bitwarden_xml_rejects_unsupported_metadata_without_disclosing_values() {
+        let mut database = keepass::Database::new();
+        let mut root = database.root_mut();
+        let mut group = root.add_group();
+        group.name = "Synthetic group".to_string();
+        group.notes = Some("synthetic unsupported group notes".to_string());
+
+        let error = bitwarden_keepass_xml(&database).unwrap_err();
+        assert!(error.to_string().contains("group metadata beyond its name"));
+        assert!(
+            !error
+                .to_string()
+                .contains("synthetic unsupported group notes")
+        );
+    }
+
+    #[test]
+    fn bitwarden_xml_rejects_xml_control_characters_and_whitespace_only_fields() {
+        let mut database = keepass::Database::new();
+        database.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Synthetic\u{1}title");
+        });
+        assert!(
+            bitwarden_keepass_xml(&database)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be represented in XML")
+        );
+
+        let mut database = keepass::Database::new();
+        database
+            .root_mut()
+            .add_entry()
+            .set_unprotected("Custom", " \n\t ");
+        assert!(
+            bitwarden_keepass_xml(&database)
+                .unwrap_err()
+                .to_string()
+                .contains("whitespace-only")
+        );
+
+        let mut database = keepass::Database::new();
+        database.root_mut().add_entry().set_unprotected("", "value");
+        assert!(
+            bitwarden_keepass_xml(&database)
+                .unwrap_err()
+                .to_string()
+                .contains("empty field names")
+        );
     }
 
     #[test]
