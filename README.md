@@ -40,8 +40,7 @@ using a mock Bitwarden CLI and real `age` (with `age-keygen -pq`) and OpenSSL.
 These exercise encrypted staging, cleanup, attachment recovery, group mapping,
 and preservation of empty and populated existing KDBX files.
 
-These are not a live bidirectional round trip: Rust import and attachment
-upload against Vaultwarden remain unverified. Attachment uploads use the
+These mock tests are not a live bidirectional round trip. Attachment uploads use the
 original KeePass filename as the FIFO basename, including spaces and Unicode,
 so the Bitwarden CLI can preserve and duplicate-check the name. The Python
 workflow remains necessary until parity is established. The existing
@@ -49,6 +48,34 @@ Python live round-trip test is explicitly opt-in and requires a disposable
 local instance and test-only account; see [scripts/tests/README.md](scripts/tests/README.md).
 
 ### Opt-in Rust live round trip
+
+Run the self-contained local Docker environment (Docker Engine/Desktop and Compose
+are the only host requirements):
+
+```bash
+scripts/test_docker_roundtrip
+```
+
+This builds the Rust CLI/test runner, starts a disposable Vaultwarden instance,
+creates a random test-only account, and configures trusted local HTTPS automatically.
+It checks KeePass-to-Vaultwarden import, passwords, URLs, attachment names/content,
+and Vaultwarden-to-KeePass backups for empty and populated destinations, preserving
+the original files byte-for-byte. It also checks passkey detection and fail-closed
+rejection on both import routes without changing the live vault. **This is not
+passkey transfer or a WebAuthn sign-in test**; bidirectional passkey support is
+tracked in [issue #24](https://github.com/willjasen/mirrorvault/issues/24).
+
+The Rust HTTPS client uses the system certificate trust store, including the
+test container's generated certificate; certificate validation is never disabled.
+No ports or host directories are exposed/mounted, and the running containers
+have no external network access. Vaultwarden data, CLI state,
+and test files live in container `tmpfs`; account secrets and the TLS private key
+are generated in memory, and only the public certificate is installed in the
+container trust store. Workflow intermediates still use signed age encryption and
+FIFO handoffs. The launcher removes containers and their test data on success,
+failure, or interruption; it retains only the reusable Docker image/build cache.
+As with other memory-only tests, use a host/VM with swap disabled or encrypted
+if memory paging is a concern. Initial image builds require internet access.
 
 The Rust integration test is ignored by default and requires an isolated, disposable
 Vaultwarden instance, a test-only unlocked Bitwarden CLI session, and local HTTPS.
@@ -61,9 +88,8 @@ cargo test --test live_round_trip -- --ignored --nocapture
 The test creates only synthetic KeePass entries and attachments, imports through the
 Rust `--bw-cli` and `--bw-attachments` workflows, verifies the live item, and performs
 both empty and populated-database reverse backups. It refuses non-local HTTPS targets
-and never replaces an existing destination database. Remaining limitations: live
-attachment filenames may differ from their KeePass names because the supported CLI
-handoff uses an opaque FIFO name, and passkey entries are intentionally rejected.
+and never replaces an existing destination database. Attachment names and bytes
+must survive both directions. Passkey entries are intentionally rejected.
 
 Rust runs report `run_started`, `run_completed`, or `run_failed` as JSON Lines on
 stderr. These events contain only the workflow mode, timing, dry-run state, and
