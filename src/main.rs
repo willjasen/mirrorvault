@@ -1,11 +1,11 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use mirrorvault::{config, keepass, security};
-use std::collections::HashMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::collections::BTreeMap;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -21,8 +21,8 @@ struct Cli {
     password: Option<String>,
     #[arg(long)]
     key_file: Option<PathBuf>,
-    #[arg(long, default_value = "exports")]
-    output_dir: PathBuf,
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
     #[arg(long)]
     dry_run: bool,
     #[arg(long)]
@@ -45,6 +45,48 @@ struct Cli {
     backup_db: Option<PathBuf>,
     #[arg(long)]
     overwrite_backup: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    KeepassToVaultwarden,
+    VaultwardenToKeepass,
+}
+
+impl Mode {
+    fn resolve(config_mode: Option<&str>, cli: &Cli) -> Result<Self> {
+        let configured = if cli.vaultwarden_to_keepass {
+            "vaultwarden_to_keepass"
+        } else {
+            config_mode.unwrap_or("keepass_to_vaultwarden")
+        };
+        let normalized = configured.trim().to_ascii_lowercase().replace('-', "_");
+        let mode = match normalized.as_str() {
+            "bw_to_keepass" | "bitwarden_to_keepass" | "vaultwarden_to_keepass" => {
+                Self::VaultwardenToKeepass
+            }
+            "keepass_to_bw" | "keepass_to_bitwarden" | "keepass_to_vaultwarden" => {
+                Self::KeepassToVaultwarden
+            }
+            _ => bail!(
+                "Unsupported global.mode. Use 'vaultwarden_to_keepass' or 'keepass_to_vaultwarden'."
+            ),
+        };
+        if mode == Self::VaultwardenToKeepass && (cli.bw_cli || cli.bw_attachments) {
+            bail!("--bw-cli and --bw-attachments require global.mode 'keepass_to_vaultwarden'.");
+        }
+        Ok(mode)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SourceDatabase {
+    config_index: usize,
+    path: PathBuf,
+    password: String,
+    key_file: Option<PathBuf>,
+    organization_name: Option<String>,
+    organization_id: Option<String>,
 }
 
 fn iter_kdbx_files(path: &Path) -> Result<Vec<PathBuf>> {
@@ -91,40 +133,92 @@ fn require_no_passkeys(path: &Path, password: &str, key_file: Option<&Path>) -> 
 
 fn configure_bw_server(url: &str, cli: &str) -> Result<()> {
     security::validate_vaultwarden_url(url)?;
-    let _ = Command::new(cli).args(["config", "server", url]).status();
-    let status = Command::new(cli).args(["status"]).output()?;
+    let configure = Command::new(cli)
+        .args(["config", "server", url])
+        .output()
+        .with_context(|| format!("could not run {cli} config server"))?;
+    let configure_output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&configure.stdout),
+        String::from_utf8_lossy(&configure.stderr)
+    );
+    if !configure.status.success()
+        && !configure_output.contains("Logout required before server config update")
+    {
+        bail!("Could not configure the Bitwarden CLI server. Check the CLI and its login state.");
+    }
+    let status = Command::new(cli)
+        .args(["status"])
+        .output()
+        .with_context(|| format!("could not run {cli} status"))?;
     if !status.status.success() {
-        bail!("Bitwarden CLI is not ready. Configure and unlock it before retrying.");
+        bail!("Bitwarden CLI status failed. Configure and unlock it before retrying.");
     }
     let text = String::from_utf8_lossy(&status.stdout);
-    let json: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
-    let server_url = json.get("serverUrl").and_then(|v| v.as_str());
-    if server_url.is_none() {
-        bail!("Could not verify the Bitwarden CLI server.");
-    }
+    let json: Value = serde_json::from_str(&text)
+        .context("Could not parse the Bitwarden CLI status response.")?;
+    let server_url = json
+        .get("serverUrl")
+        .and_then(Value::as_str)
+        .context("Could not verify the Bitwarden CLI server URL.")?;
     let configured = security::normalized_server_url(url)?;
-    let actual = security::normalized_server_url(server_url.unwrap())?;
+    let actual = security::normalized_server_url(server_url)?;
     if configured != actual {
         bail!(
-            "Bitwarden CLI is configured for {}, not the configured Vaultwarden URL {}.",
-            server_url.unwrap(),
-            url
+            "Bitwarden CLI is configured for an unexpected server. Log out, configure {}, and log in again.",
+            url,
         );
+    }
+    if json.get("status").and_then(Value::as_str) != Some("unlocked") {
+        bail!("Bitwarden CLI is locked. Run `bw unlock` and retry with BW_SESSION set.");
     }
     Ok(())
 }
 
+fn resolve_bw_org_id(
+    organization_name: Option<&str>,
+    organization_id: Option<&str>,
+    bw: &str,
+) -> Result<Option<String>> {
+    if let Some(id) = organization_id.filter(|value| !value.is_empty()) {
+        return Ok(Some(id.to_string()));
+    }
+    let Some(name) = organization_name.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let listed = Command::new(bw)
+        .args(["list", "organizations", "--raw"])
+        .output()
+        .with_context(|| format!("could not list organizations with {bw}"))?;
+    if !listed.status.success() {
+        bail!("Could not list Vaultwarden organizations. Unlock the Bitwarden CLI and retry.");
+    }
+    let organizations: Vec<Value> = serde_json::from_slice(&listed.stdout)
+        .context("Could not parse organizations returned by the Bitwarden CLI.")?;
+    let org_id = find_bw_org_id(name, &organizations);
+    org_id
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("Could not find Vaultwarden organization named {name:?}."))
+}
+
+fn find_bw_org_id(name: &str, organizations: &[Value]) -> Option<String> {
+    organizations.iter().find_map(|organization| {
+        let candidate_name = organization.get("name").and_then(Value::as_str);
+        let candidate_id = organization.get("id").and_then(Value::as_str);
+        (candidate_name == Some(name) || candidate_id == Some(name))
+            .then(|| candidate_id.map(str::to_string))
+            .flatten()
+    })
+}
+
 fn import_with_bw(
-    path: &Path,
-    password: &str,
-    key_file: Option<&Path>,
+    source: &SourceDatabase,
     url: &str,
-    org_id: Option<&str>,
     bw: &str,
     temp_dir: &Path,
     key_dir: &Path,
-) -> Result<()> {
-    require_no_passkeys(path, password, key_file)?;
+) -> Result<Option<String>> {
+    require_no_passkeys(&source.path, &source.password, source.key_file.as_deref())?;
     if !security::command_exists(bw) {
         bail!(
             "Bitwarden CLI not found. Install it, configure the Vaultwarden server, unlock it, then rerun with --bw-cli."
@@ -134,30 +228,34 @@ fn import_with_bw(
     if !security::command_exists("keepassxc-cli") {
         bail!("keepassxc-cli is required for the supported encrypted import path.");
     }
-    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
-    let run_dir = temp_dir.join(format!(
-        "keepass-import-{}-{}",
-        path.file_stem().unwrap_or_default().to_string_lossy(),
-        timestamp
-    ));
-    std::fs::create_dir_all(&run_dir)?;
+    let org_id = resolve_bw_org_id(
+        source.organization_name.as_deref(),
+        source.organization_id.as_deref(),
+        bw,
+    )?;
+    std::fs::create_dir_all(temp_dir)?;
+    let run_dir = tempfile::Builder::new()
+        .prefix("keepass-import-")
+        .tempdir_in(temp_dir)
+        .context("could not create encrypted import staging directory")?;
     let (identity, recipient) = security::generate_age_identity()?;
-    let xml_path = run_dir.join("keepass.xml.age");
+    let xml_path = run_dir.path().join("keepass.xml.age");
     let mut export = Command::new("keepassxc-cli");
     export.arg("export").arg("-q");
-    if let Some(key_file) = key_file {
+    if let Some(key_file) = source.key_file.as_deref() {
         export.args(["-k"]).arg(key_file);
     }
-    export.args(["-f", "xml"]).arg(path);
+    export.args(["-f", "xml"]).arg(&source.path);
     export.stdin(std::process::Stdio::piped());
     export.stdout(std::process::Stdio::piped());
+    export.stderr(std::process::Stdio::piped());
     let mut child = export.spawn()?;
     use std::io::Write;
     child
         .stdin
         .take()
         .unwrap()
-        .write_all(format!("{}\n", password).as_bytes())?;
+        .write_all(format!("{}\n", source.password).as_bytes())?;
     let output = child.wait_with_output()?;
     if !output.status.success() {
         bail!("KeePassXC export failed.");
@@ -166,28 +264,118 @@ fn import_with_bw(
     security::sign_and_verify(&xml_path, key_dir)?;
     let decrypted = security::decrypt_file(&xml_path, &identity)?;
     let mut command = vec![bw.to_string(), "import".to_string()];
-    if let Some(org_id) = org_id {
+    if let Some(org_id) = org_id.as_deref() {
         command.push("--organizationid".to_string());
         command.push(org_id.to_string());
     }
     command.push("keepass2xml".to_string());
     command.push("{fifo}".to_string());
-    security::run_with_fifo(&command, &decrypted, &run_dir, "keepass.xml")?;
-    let _ = Command::new(bw).arg("sync").status();
-    let _ = std::fs::remove_dir_all(&run_dir);
+    security::run_with_fifo(&command, &decrypted, run_dir.path(), "keepass.xml")?;
+    if !Command::new(bw)
+        .arg("sync")
+        .output()
+        .context("could not run Bitwarden CLI sync")?
+        .status
+        .success()
+    {
+        bail!("Bitwarden CLI sync failed after import.");
+    }
+    Ok(org_id)
+}
+
+fn source_databases(
+    cli: &Cli,
+    databases: &[BTreeMap<String, Value>],
+    globals: &BTreeMap<String, Value>,
+) -> Result<Vec<SourceDatabase>> {
+    let configured = if databases.is_empty() {
+        vec![BTreeMap::new()]
+    } else {
+        databases.to_vec()
+    };
+    let cli_paths: Vec<PathBuf> = cli.db.iter().chain(cli.db_dir.iter()).cloned().collect();
+    let mut sources = Vec::new();
+    for (config_index, database) in configured.into_iter().enumerate() {
+        let paths: Vec<PathBuf> = if cli_paths.is_empty() {
+            config::list_value(&database, &["keepass_paths", "keepass_path"])
+                .into_iter()
+                .map(PathBuf::from)
+                .collect()
+        } else {
+            cli_paths.clone()
+        };
+        if paths.is_empty() {
+            bail!(
+                "Provide keepass_path for configured database {}, or pass --db/--db-dir.",
+                config_index + 1
+            );
+        }
+        let source_count = sources.len();
+        for configured_path in paths {
+            for path in iter_kdbx_files(&configured_path)? {
+                sources.push(SourceDatabase {
+                    config_index,
+                    path,
+                    password: cli
+                        .password
+                        .clone()
+                        .or_else(|| config::database_value(&database, globals, "keepass_password"))
+                        .unwrap_or_default(),
+                    key_file: cli.key_file.clone().or_else(|| {
+                        config::database_value(&database, globals, "keepass_key_file")
+                            .map(PathBuf::from)
+                    }),
+                    organization_name: cli.org_name.clone().or_else(|| {
+                        config::database_value(&database, globals, "vaultwarden_organization_name")
+                    }),
+                    organization_id: cli.org_id.clone().or_else(|| {
+                        if cli.org_name.is_some() {
+                            None
+                        } else {
+                            config::database_value(
+                                &database,
+                                globals,
+                                "vaultwarden_organization_id",
+                            )
+                        }
+                    }),
+                });
+            }
+        }
+        if sources.len() == source_count {
+            bail!(
+                "No .kdbx files found for configured database {}.",
+                config_index + 1
+            );
+        }
+    }
+    Ok(sources)
+}
+
+fn validate_source_cardinality(sources: &[SourceDatabase], operation: &str) -> Result<()> {
+    let mut counts = BTreeMap::new();
+    for source in sources {
+        *counts.entry(source.config_index).or_insert(0) += 1;
+    }
+    if let Some((index, _)) = counts.iter().find(|(_, count)| **count != 1) {
+        bail!(
+            "{operation} requires exactly one KDBX for configured database {}.",
+            index + 1
+        );
+    }
     Ok(())
 }
 
 fn attach_preserved_data(
-    path: &Path,
-    password: &str,
-    key_file: Option<&Path>,
+    source: &SourceDatabase,
     url: &str,
-    org_id: Option<&str>,
     bw: &str,
     temp_dir: &Path,
     key_dir: &Path,
 ) -> Result<serde_json::Value> {
+    let path = &source.path;
+    let password = &source.password;
+    let key_file = source.key_file.as_deref();
     require_no_passkeys(path, password, key_file)?;
     if !security::command_exists(bw) {
         bail!("Bitwarden CLI not found.");
@@ -196,6 +384,11 @@ fn attach_preserved_data(
         bail!("Export BW_SESSION=\"$(bw unlock --raw)\" before attaching data.");
     }
     configure_bw_server(url, bw)?;
+    let org_id = resolve_bw_org_id(
+        source.organization_name.as_deref(),
+        source.organization_id.as_deref(),
+        bw,
+    )?;
 
     let database = keepass::open_database(path, password, key_file)?;
     let entries = keepass::collect_preserved_entries(&database);
@@ -205,7 +398,7 @@ fn attach_preserved_data(
         "items".to_string(),
         "--raw".to_string(),
     ];
-    if let Some(org_id) = org_id {
+    if let Some(org_id) = org_id.as_deref() {
         list_command.extend(["--organizationid".to_string(), org_id.to_string()]);
     }
     let output = Command::new(&list_command[0])
@@ -306,27 +499,11 @@ fn attach_preserved_data(
         }
     }
 
-    Ok(serde_json::json!({"uploaded": uploaded, "skipped": skipped}))
-}
-
-fn resolve_mode(cli: &Cli, config: &config::Config) -> Result<String> {
-    let mode = if cli.vaultwarden_to_keepass {
-        "vaultwarden_to_keepass"
-    } else {
-        let value = config::value(&config.global, "mode")
-            .unwrap_or_else(|| "keepass_to_vaultwarden".to_string());
-        return match value.to_lowercase().replace('-', "_").as_str() {
-            "bw_to_keepass" | "bitwarden_to_keepass" | "vaultwarden_to_keepass" => Ok("vaultwarden_to_keepass".to_string()),
-            "keepass_to_bw" | "keepass_to_bitwarden" | "keepass_to_vaultwarden" => Ok("keepass_to_vaultwarden".to_string()),
-            _ => bail!("Unsupported global.mode. Use 'vaultwarden_to_keepass' or 'keepass_to_vaultwarden'."),
-        };
-    };
-    let normalized = mode.to_lowercase().replace('-', "_");
-    match normalized.as_str() {
-        "bw_to_keepass" | "bitwarden_to_keepass" | "vaultwarden_to_keepass" => Ok("vaultwarden_to_keepass".to_string()),
-        "keepass_to_bw" | "keepass_to_bitwarden" | "keepass_to_vaultwarden" => Ok("keepass_to_vaultwarden".to_string()),
-        _ => bail!("Unsupported global.mode. Use 'vaultwarden_to_keepass' or 'keepass_to_vaultwarden'."),
-    }
+    Ok(serde_json::json!({
+        "uploaded": uploaded,
+        "skipped": skipped,
+        "organization_id": org_id
+    }))
 }
 
 fn export_name(database: &BTreeMap<String, serde_json::Value>, globals: &BTreeMap<String, serde_json::Value>, fallback: &str) -> String {
@@ -335,6 +512,12 @@ fn export_name(database: &BTreeMap<String, serde_json::Value>, globals: &BTreeMa
         .or_else(|| config::database_value(database, globals, "vaultwarden_username"))
         .or_else(|| config::database_value(database, globals, "vaultwarden_email"))
         .unwrap_or_else(|| fallback.to_string())
+}
+
+fn backup_output_dir(cli: &Cli, globals: &BTreeMap<String, Value>) -> PathBuf {
+    cli.output_dir.clone()
+        .or_else(|| config::value(globals, "output_dir").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("exports"))
 }
 
 fn merge_attachment_metadata(vault_export: &mut serde_json::Value, live_items: &[serde_json::Value]) {
@@ -386,28 +569,7 @@ fn reverse_backup(
     let run_dir = temp_dir.join(format!("vaultwarden-{}-{}", keepass::slugify(label), timestamp));
     std::fs::create_dir_all(&run_dir)?;
     let result = (|| -> Result<serde_json::Value> {
-        let resolved_org_id = if organization_id.is_some() {
-            organization_id.map(str::to_string)
-        } else if let Some(name) = organization_name {
-            let listed = Command::new(bw).args(["list", "organizations", "--raw"]).output()?;
-            if !listed.status.success() {
-                bail!("Could not list Vaultwarden organizations.");
-            }
-            let organizations: Vec<serde_json::Value> = serde_json::from_slice(&listed.stdout)?;
-            organizations.iter().find_map(|organization| {
-                let org_name = organization.get("name").and_then(|v| v.as_str());
-                let org_id = organization.get("id").and_then(|v| v.as_str());
-                if org_name == Some(name) || org_id == Some(name) { org_id.map(str::to_string) } else { None }
-            }).or_else(|| {
-                // Preserve the existing CLI error as a result for the caller.
-                None
-            })
-        } else {
-            None
-        };
-        if organization_name.is_some() && resolved_org_id.is_none() {
-            bail!("Could not find Vaultwarden organization named {:?}.", organization_name);
-        }
+        let resolved_org_id = resolve_bw_org_id(organization_name, organization_id, bw)?;
         let (identity, recipient) = security::generate_age_identity()?;
         let export_path = run_dir.join(format!("vaultwarden-export-{}.json.age", keepass::slugify(label)));
         let mut export_command = vec![bw.to_string(), "--raw".to_string(), "export".to_string(), "--format".to_string(), "json".to_string()];
@@ -515,12 +677,21 @@ fn main() -> Result<()> {
     if cli.bw_attachments && cli.dry_run {
         bail!("--bw-attachments cannot be combined with --dry-run.");
     }
+    if cli.bw_attachments && cli.bw_cli {
+        bail!("--bw-attachments and --bw-cli are separate workflows; run them separately.");
+    }
     let config = config::load_config(&cli.config_file)?;
     let globals = &config.global;
+    let databases = config::configured_databases(&config);
+    let mode = Mode::resolve(config::value(globals, "mode").as_deref(), &cli)?;
     let vault_url = cli
         .vault_url
         .clone()
         .or_else(|| config::value(globals, "vaultwarden_url"));
+    let api_key = cli
+        .api_key
+        .clone()
+        .or_else(|| config::value(globals, "vaultwarden_api_key"));
     let bw = config::value(globals, "bw_cli").unwrap_or_else(|| "bw".to_string());
     let temp_dir = config::value(globals, "temp_dir")
         .map(PathBuf::from)
@@ -528,20 +699,9 @@ fn main() -> Result<()> {
     let key_dir = config::value(globals, "key_dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("keys"));
-    let output_dir = if cli.output_dir == PathBuf::from("exports") {
-        config::value(globals, "output_dir")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| cli.output_dir.clone())
-    } else {
-        cli.output_dir.clone()
-    };
-
-    let mode = resolve_mode(&cli, &config)?;
-    if mode == "vaultwarden_to_keepass" && (cli.bw_cli || cli.bw_attachments) {
-        bail!("--bw-cli and --bw-attachments require global.mode 'keepass_to_vaultwarden'.");
-    }
-    if mode == "vaultwarden_to_keepass" {
-        let mut entries: Vec<BTreeMap<String, serde_json::Value>> = config.keepass_databases.clone();
+    if mode == Mode::VaultwardenToKeepass {
+        let output_dir = backup_output_dir(&cli, globals);
+        let mut entries = databases.clone();
         if entries.is_empty() {
             entries.push(BTreeMap::new());
         }
@@ -591,64 +751,43 @@ fn main() -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&serde_json::json!({"databases": results}))?);
         return Ok(());
     }
-
-    let mut databases = Vec::new();
-    if let Some(db) = &cli.db {
-        databases.extend(iter_kdbx_files(db)?);
-    } else if let Some(dir) = &cli.db_dir {
-        databases.extend(iter_kdbx_files(dir)?);
-    } else {
-        for database in &config.keepass_databases {
-            if let Some(path) = config::value(database, "keepass_path")
-                .or_else(|| config::value(database, "keepass_paths"))
-            {
-                databases.extend(iter_kdbx_files(Path::new(&path))?);
-            }
-        }
+    if cli.backup_db.is_some() || cli.overwrite_backup {
+        bail!("--backup-db and --overwrite-backup require --vaultwarden-to-keepass.");
     }
-    if databases.is_empty() {
+    if cli.output_dir.is_some() {
+        bail!(
+            "--output-dir applies only to Vaultwarden-to-KeePass backups."
+        );
+    }
+    if databases.is_empty() && cli.db.is_none() && cli.db_dir.is_none() {
         bail!(
             "Define keepass_databases in config.json, or pass --db/--db-dir for a single database."
         );
     }
+    let sources = source_databases(&cli, &databases, globals)?;
+    if sources.is_empty() {
+        bail!("No .kdbx files found in the configured KeePass paths.");
+    }
 
     if cli.bw_attachments {
-        if databases.len() != 1 {
-            bail!("--bw-attachments requires exactly one KDBX.");
+        validate_source_cardinality(&sources, "--bw-attachments")?;
+        let url = vault_url
+            .as_deref()
+            .filter(|url| !url.is_empty())
+            .context("vaultwarden_url is required for --bw-attachments operations.")?;
+        let mut results = Vec::new();
+        for source in &sources {
+            let result = attach_preserved_data(source, url, &bw, &temp_dir, &key_dir)?;
+            results.push(serde_json::json!({
+                "database": source.path.file_stem().unwrap_or_default().to_string_lossy(),
+                "uploaded": result["uploaded"],
+                "skipped": result["skipped"],
+                "organization_id": result["organization_id"]
+            }));
         }
-        let password = cli.password.clone().unwrap_or_else(|| {
-            config
-                .keepass_databases
-                .first()
-                .and_then(|db| config::database_value(db, globals, "keepass_password"))
-                .unwrap_or_default()
-        });
-        let key_file = cli.key_file.clone().or_else(|| {
-            config
-                .keepass_databases
-                .first()
-                .and_then(|db| config::database_value(db, globals, "keepass_key_file"))
-                .map(PathBuf::from)
-        });
-        let org_id = cli.org_id.clone().or_else(|| {
-            config
-                .keepass_databases
-                .first()
-                .and_then(|db| config::database_value(db, globals, "vaultwarden_organization_id"))
-        });
-        let result = attach_preserved_data(
-            &databases[0],
-            &password,
-            key_file.as_deref(),
-            vault_url.as_deref().unwrap_or_default(),
-            org_id.as_deref(),
-            &bw,
-            &temp_dir,
-            &key_dir,
-        )?;
         println!(
             "{}",
-            serde_json::json!({"databases":[{"database":databases[0].file_stem().unwrap_or_default().to_string_lossy(),"uploaded":result["uploaded"],"skipped":result["skipped"],"organization_id":org_id}]})
+            serde_json::to_string_pretty(&serde_json::json!({"databases":results}))?
         );
         return Ok(());
     }
@@ -657,56 +796,189 @@ fn main() -> Result<()> {
         if cli.dry_run {
             bail!("--bw-cli cannot be combined with --dry-run.");
         }
-        if databases.len() != 1 {
-            bail!("--bw-cli requires exactly one KDBX.");
+        validate_source_cardinality(&sources, "--bw-cli")?;
+        let url = vault_url
+            .as_deref()
+            .filter(|url| !url.is_empty())
+            .context("vaultwarden_url is required for --bw-cli operations.")?;
+        let mut results = Vec::new();
+        for source in sources {
+            let org_id = import_with_bw(&source, url, &bw, &temp_dir, &key_dir)?;
+            results.push(serde_json::json!({
+                "database": source.path.file_stem().unwrap_or_default().to_string_lossy(),
+                "imported": true,
+                "organization_id": org_id
+            }));
         }
-        let password = cli.password.clone().unwrap_or_else(|| {
-            config
-                .keepass_databases
-                .first()
-                .and_then(|db| config::database_value(db, globals, "keepass_password"))
-                .unwrap_or_default()
-        });
-        let org_id = cli.org_id.clone().or_else(|| {
-            config
-                .keepass_databases
-                .first()
-                .and_then(|db| config::database_value(db, globals, "vaultwarden_organization_id"))
-        });
-        import_with_bw(
-            &databases[0],
-            &password,
-            cli.key_file.as_deref(),
-            vault_url.as_deref().unwrap_or_default(),
-            org_id.as_deref(),
-            &bw,
-            &temp_dir,
-            &key_dir,
-        )?;
         println!(
             "{}",
-            serde_json::json!({"databases":[{"database":databases[0].file_stem().unwrap_or_default().to_string_lossy(),"imported":true,"organization_id":org_id}]})
+            serde_json::to_string_pretty(&serde_json::json!({"databases":results}))?
         );
         return Ok(());
     }
 
+    if !cli.dry_run && (vault_url.is_some() || api_key.is_some()) {
+        bail!(
+            "Direct Vaultwarden API imports are not implemented in Rust. Use --bw-cli for a live import, --dry-run for a report, or the legacy Python CLI for the API workflow."
+        );
+    }
+
     let mut report = Vec::new();
-    for path in databases {
-        let password = cli.password.clone().unwrap_or_else(|| {
-            config
-                .keepass_databases
-                .first()
-                .and_then(|db| config::database_value(db, globals, "keepass_password"))
-                .unwrap_or_default()
-        });
-        let summary = keepass::summarize_database(&path, &password, cli.key_file.as_deref())?;
+    for source in sources {
+        let summary = keepass::summarize_database(
+            &source.path,
+            &source.password,
+            source.key_file.as_deref(),
+        )?;
         report.push(summary);
     }
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({"databases":report}))?
     );
-
-    let _ = output_dir;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_cli() -> Cli {
+        Cli::try_parse_from(["mirrorvault"]).unwrap()
+    }
+
+    #[test]
+    fn accepts_python_mode_aliases_and_cli_override() {
+        let cli = default_cli();
+        assert_eq!(
+            Mode::resolve(Some("keepass-to-bw"), &cli).unwrap(),
+            Mode::KeepassToVaultwarden
+        );
+        assert_eq!(
+            Mode::resolve(Some("bw_to_keepass"), &cli).unwrap(),
+            Mode::VaultwardenToKeepass
+        );
+
+        let mut cli = default_cli();
+        cli.vaultwarden_to_keepass = true;
+        assert_eq!(
+            Mode::resolve(Some("keepass_to_vaultwarden"), &cli).unwrap(),
+            Mode::VaultwardenToKeepass
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_and_incompatible_modes() {
+        let cli = default_cli();
+        assert!(Mode::resolve(Some("unknown"), &cli).is_err());
+
+        let mut cli = default_cli();
+        cli.bw_cli = true;
+        assert!(Mode::resolve(Some("vaultwarden_to_keepass"), &cli).is_err());
+    }
+
+    #[test]
+    fn backup_output_directory_obeys_cli_and_config_precedence() {
+        let mut cli = default_cli();
+        let mut globals = BTreeMap::new();
+        assert_eq!(backup_output_dir(&cli, &globals), PathBuf::from("exports"));
+        globals.insert("output_dir".into(), serde_json::json!("configured"));
+        assert_eq!(backup_output_dir(&cli, &globals), PathBuf::from("configured"));
+        cli.output_dir = Some(PathBuf::from("exports"));
+        assert_eq!(backup_output_dir(&cli, &globals), PathBuf::from("exports"));
+    }
+
+    #[test]
+    fn resolves_organization_by_name_or_id() {
+        let organizations = vec![serde_json::json!({"id":"org-123","name":"Example Org"})];
+        assert_eq!(
+            find_bw_org_id("Example Org", &organizations).as_deref(),
+            Some("org-123")
+        );
+        assert_eq!(
+            find_bw_org_id("org-123", &organizations).as_deref(),
+            Some("org-123")
+        );
+        assert!(find_bw_org_id("Missing Org", &organizations).is_none());
+    }
+
+    #[test]
+    fn resolves_each_database_paths_and_credentials_with_cli_precedence() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.kdbx");
+        let second = directory.path().join("second.kdbx");
+        std::fs::write(&first, []).unwrap();
+        std::fs::write(&second, []).unwrap();
+
+        let databases: Vec<BTreeMap<String, Value>> = serde_json::from_value(serde_json::json!([
+            {
+                "keepass_paths": [first, second],
+                "keepass_password": "first-password",
+                "vaultwarden_organization_name": "First Org"
+            },
+            {
+                "keepass_path": first,
+                "keepass_password": "second-password",
+                "vaultwarden_organization_id": "org-id"
+            }
+        ]))
+        .unwrap();
+        let globals = BTreeMap::from([(
+            "keepass_key_file".to_string(),
+            Value::String("global.key".to_string()),
+        )]);
+        let cli = default_cli();
+        let sources = source_databases(&cli, &databases, &globals).unwrap();
+        assert_eq!(sources.len(), 3);
+        assert_eq!(sources[0].password, "first-password");
+        assert_eq!(sources[1].password, "first-password");
+        assert_eq!(sources[2].password, "second-password");
+        assert_eq!(
+            sources[0].key_file.as_deref(),
+            Some(Path::new("global.key"))
+        );
+        assert_eq!(sources[0].organization_name.as_deref(), Some("First Org"));
+        assert_eq!(sources[2].organization_id.as_deref(), Some("org-id"));
+
+        let mut cli = default_cli();
+        cli.password = Some("cli-password".to_string());
+        cli.key_file = Some(PathBuf::from("cli.key"));
+        cli.org_name = Some("CLI Org".to_string());
+        let overridden = source_databases(&cli, &databases, &globals).unwrap();
+        assert!(
+            overridden
+                .iter()
+                .all(|source| source.password == "cli-password")
+        );
+        assert!(
+            overridden
+                .iter()
+                .all(|source| source.key_file.as_deref() == Some(Path::new("cli.key")))
+        );
+        assert!(
+            overridden
+                .iter()
+                .all(|source| source.organization_name.as_deref() == Some("CLI Org"))
+        );
+        assert!(
+            overridden
+                .iter()
+                .all(|source| source.organization_id.is_none())
+        );
+        assert!(validate_source_cardinality(&sources, "--bw-cli").is_err());
+        assert!(validate_source_cardinality(&[sources[0].to_owned()], "--bw-cli").is_ok());
+
+        let mut cli = default_cli();
+        cli.db = Some(second.clone());
+        cli.org_id = Some("cli-org-id".to_string());
+        let cli_overrides = source_databases(&cli, &databases, &globals).unwrap();
+        assert!(cli_overrides.iter().all(|source| source.path == second));
+        assert!(
+            cli_overrides
+                .iter()
+                .all(|source| source.organization_id.as_deref() == Some("cli-org-id"))
+        );
+
+        assert!(source_databases(&default_cli(), &[BTreeMap::new()], &globals).is_err());
+    }
 }
