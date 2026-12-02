@@ -71,6 +71,10 @@ fn dry_run_reports_nested_data_and_passkeys_without_disclosing_values() {
     assert_eq!(summary["with_attachments"], 1);
     assert_eq!(summary["with_history"], 1);
     let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("\"event\":\"run_started\""));
+    assert!(stderr.contains("\"event\":\"run_completed\""));
+    assert!(!stderr.contains("synthetic-"));
     for secret in [
         "Synthetic title",
         "synthetic-private-value",
@@ -94,6 +98,7 @@ fn dry_run_reports_nested_data_and_passkeys_without_disclosing_values() {
     ]);
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("\"event\":\"run_failed\""));
     assert!(error.contains("No Vaultwarden changes were made"));
     assert!(!error.contains("synthetic-private-value"));
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);

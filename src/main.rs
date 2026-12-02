@@ -1,7 +1,7 @@
 use ::keepass::Database;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use mirrorvault::{config, keepass, security};
+use mirrorvault::{config, keepass, report, security};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -404,6 +404,10 @@ fn validate_source_cardinality(sources: &[SourceDatabase], operation: &str) -> R
     Ok(())
 }
 
+fn attachment_name_exists(name: &str, existing_names: &std::collections::HashSet<String>) -> bool {
+    existing_names.contains(name)
+}
+
 fn attach_preserved_data(
     source: &SourceDatabase,
     url: &str,
@@ -502,6 +506,7 @@ fn attach_preserved_data(
             .filter_map(|attachment| attachment.get("fileName").and_then(|v| v.as_str()))
             .map(str::to_string)
             .collect();
+        let mut uploaded_names = existing_names.clone();
 
         let mut uploads = entry.attachments;
         if let Some(history) = entry.history {
@@ -510,7 +515,7 @@ fn attach_preserved_data(
         }
 
         for (name, bytes) in uploads {
-            if existing_names.contains(&name) {
+            if attachment_name_exists(&name, &uploaded_names) {
                 skipped += 1;
                 continue;
             }
@@ -532,7 +537,8 @@ fn attach_preserved_data(
                 "--itemid".to_string(),
                 item_id.to_string(),
             ];
-            security::run_with_fifo(&command, &plaintext, staging.path(), "attachment")?;
+            security::run_with_fifo(&command, &plaintext, staging.path(), &name)?;
+            uploaded_names.insert(name);
             uploaded += 1;
         }
     }
@@ -811,7 +817,7 @@ fn reverse_backup(
     })
 }
 
-fn main() -> Result<()> {
+fn run() -> Result<()> {
     let cli = Cli::parse();
     if cli.bw_attachments && cli.dry_run {
         bail!("--bw-attachments cannot be combined with --dry-run.");
@@ -841,6 +847,14 @@ fn main() -> Result<()> {
     let key_dir = config::value(globals, "key_dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("keys"));
+    let report_mode = match mode {
+        Mode::KeepassToVaultwarden if cli.bw_attachments => "keepass_to_vaultwarden_attachments",
+        Mode::KeepassToVaultwarden if cli.bw_cli => "keepass_to_vaultwarden_import",
+        Mode::KeepassToVaultwarden => "keepass_to_vaultwarden",
+        Mode::VaultwardenToKeepass => "vaultwarden_to_keepass",
+    };
+    let database_count = if databases.is_empty() { 1 } else { databases.len() };
+    report::run_started(report_mode, cli.dry_run, database_count);
     if mode == Mode::VaultwardenToKeepass {
         let output_dir = backup_output_dir(&cli, globals);
         let mut entries = databases.clone();
@@ -915,6 +929,7 @@ fn main() -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({"databases": results}))?
         );
+        report::run_completed(report_mode, cli.dry_run, results.len());
         return Ok(());
     }
     if cli.backup_db.is_some() || cli.overwrite_backup {
@@ -953,6 +968,7 @@ fn main() -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({"databases":results}))?
         );
+        report::run_completed(report_mode, cli.dry_run, results.len());
         return Ok(());
     }
 
@@ -975,6 +991,7 @@ fn main() -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({"databases":results}))?
         );
+        report::run_completed(report_mode, cli.dry_run, results.len());
         return Ok(());
     }
 
@@ -997,7 +1014,16 @@ fn main() -> Result<()> {
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({"databases":report}))?
     );
+    report::run_completed(report_mode, cli.dry_run, report.len());
     Ok(())
+}
+
+fn main() {
+    if let Err(error) = run() {
+        report::run_failed();
+        eprintln!("Error: {error:#}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
@@ -1030,6 +1056,21 @@ mod tests {
         })];
         let error = merge_attachment_metadata(&mut export, &live).unwrap_err();
         assert!(error.to_string().contains("filename"));
+    }
+
+    #[test]
+    fn attachment_duplicate_detection_preserves_names_and_skips_uploaded_names() {
+        let existing = std::collections::HashSet::from([
+            "Archive Notes 2026.txt".to_string(),
+            "Résumé_日本語.pdf".to_string(),
+        ]);
+        assert!(attachment_name_exists("Archive Notes 2026.txt", &existing));
+        assert!(attachment_name_exists("Résumé_日本語.pdf", &existing));
+
+        let mut uploaded = existing.clone();
+        assert!(!attachment_name_exists("new.bin", &uploaded));
+        uploaded.insert("new.bin".to_string());
+        assert!(attachment_name_exists("new.bin", &uploaded));
     }
 
     #[test]
