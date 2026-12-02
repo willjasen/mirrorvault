@@ -764,12 +764,12 @@ def write_secure_command_output(
     signing_keys: Dict[str, Path],
 ) -> bytes:
     encrypt_command_output(command, encrypted_path, age_recipient)
-    plaintext = decrypt_age_file(encrypted_path, age_identity)
     sign_and_verify_temp_artifact(
         encrypted_path=encrypted_path,
         private_key=signing_keys["private_key"],
         public_key=signing_keys["public_key"],
     )
+    plaintext = decrypt_age_file(encrypted_path, age_identity)
     return plaintext
 
 
@@ -827,28 +827,81 @@ def list_vaultwarden_items(
     command = [cli, "list", "items", "--raw"]
     if organization_id:
         command.extend(["--organizationid", organization_id])
-    listed = subprocess.run(
-        command,
-        check=True,
-        capture_output=True,
-        text=True,
-        env=os.environ.copy(),
-    )
-    items = json.loads(listed.stdout)
+    try:
+        listed = subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("Attachment metadata retrieval failed: Vaultwarden CLI is unavailable.") from exc
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError("Attachment metadata retrieval failed: `bw list items` returned an error.") from exc
+    try:
+        items = json.loads(listed.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Attachment metadata retrieval failed: `bw list items` returned malformed JSON.") from exc
+    if not isinstance(items, list):
+        raise RuntimeError("Attachment metadata retrieval failed: `bw list items` did not return a JSON array.")
     if organization_id:
         return items
-    return [item for item in items if not item.get("organizationId")]
+    return [item for item in items if isinstance(item, dict) and not item.get("organizationId")]
 
 
 def merge_attachment_metadata(
     vault_export: Dict[str, Any],
     live_items: List[Dict[str, Any]],
 ) -> None:
-    live_by_id = {item.get("id"): item for item in live_items if item.get("id")}
+    if not isinstance(live_items, list):
+        raise RuntimeError("Attachment metadata retrieval failed: live item metadata is not a list.")
+
+    live_by_id: Dict[str, Dict[str, Any]] = {}
+    for live_item in live_items:
+        if not isinstance(live_item, dict):
+            raise RuntimeError("Attachment metadata retrieval failed: live item metadata contains a non-object.")
+        live_id = live_item.get("id")
+        attachments = live_item.get("attachments")
+        if isinstance(attachments, list) and attachments:
+            if not isinstance(live_id, str) or not live_id:
+                raise RuntimeError("Attachment metadata retrieval failed: an attachment-bearing item has no identifier.")
+            live_by_id[live_id] = live_item
+
+        if attachments is not None and not isinstance(attachments, list):
+            raise RuntimeError("Attachment metadata retrieval failed: attachments metadata is not an array.")
+        if isinstance(attachments, list):
+            for attachment in attachments:
+                if not isinstance(attachment, dict):
+                    raise RuntimeError("Attachment metadata retrieval failed: attachment metadata is not an object.")
+                attachment_id = attachment.get("id")
+                filename = attachment.get("fileName") or attachment.get("name")
+                if not isinstance(attachment_id, str) or not attachment_id:
+                    raise RuntimeError("Attachment metadata retrieval failed: attachment identifier is missing.")
+                if not isinstance(filename, str) or not filename:
+                    raise RuntimeError("Attachment metadata retrieval failed: attachment filename is missing.")
+
+    items = vault_export.get("items")
+    if not isinstance(items, list):
+        raise RuntimeError("Attachment metadata retrieval failed: exported Vaultwarden items are missing or malformed.")
     for item in vault_export.get("items", []):
-        live_item = live_by_id.get(item.get("id"))
-        if live_item and live_item.get("attachments"):
+        if not isinstance(item, dict):
+            raise RuntimeError("Attachment metadata retrieval failed: exported item metadata is not an object.")
+        item_id = item.get("id")
+        existing_attachments = item.get("attachments")
+        if existing_attachments is not None:
+            if not isinstance(existing_attachments, list):
+                raise RuntimeError("Attachment metadata retrieval failed: exported attachment metadata is not an array.")
+            if existing_attachments:
+                if not isinstance(item_id, str) or not item_id:
+                    raise RuntimeError("Attachment metadata retrieval failed: an attachment-bearing exported item has no identifier.")
+        if not isinstance(item_id, str) or not item_id:
+            continue
+        live_item = live_by_id.get(item_id)
+        if live_item is not None:
             item["attachments"] = live_item["attachments"]
+        elif existing_attachments:
+            raise RuntimeError("Attachment metadata retrieval failed: attachment metadata is unavailable for an exported item.")
 
 
 def resolve_bitwarden_cli_org_id(
@@ -973,9 +1026,15 @@ def download_vaultwarden_attachment(
     manifest: List[Dict[str, str]] | None = None,
     organization_id: str | None = None,
 ) -> Path:
-    attachment_id = attachment.get("id") or attachment.get("fileName")
-    if not attachment_id:
-        raise RuntimeError(f"Attachment for item {item.get('id')} has no id or filename.")
+    attachment_id = attachment.get("id")
+    item_id = item.get("id")
+    filename = attachment.get("fileName") or attachment.get("name")
+    if not isinstance(attachment_id, str) or not attachment_id:
+        raise RuntimeError("Attachment metadata is missing: attachment identifier is unavailable.")
+    if not isinstance(item_id, str) or not item_id:
+        raise RuntimeError("Attachment metadata is missing: item identifier is unavailable.")
+    if not isinstance(filename, str) or not filename:
+        raise RuntimeError("Attachment metadata is missing: attachment filename is unavailable.")
     item_dir = output_dir / uuid.uuid4().hex
     item_dir.mkdir(parents=True, exist_ok=True)
     output_path = item_dir / f"{uuid.uuid4().hex}.age"
@@ -985,7 +1044,7 @@ def download_vaultwarden_attachment(
         "attachment",
         str(attachment_id),
         "--itemid",
-        str(item["id"]),
+        str(item_id),
         "--raw",
     ]
     if organization_id:
@@ -1045,7 +1104,17 @@ def attach_bitwarden_attachments(
 
     attached = 0
     for attachment in attachments:
-        filename = attachment.get("fileName") or attachment.get("name") or attachment.get("id") or "attachment"
+        if not isinstance(attachment, dict):
+            raise RuntimeError("Attachment metadata is missing: attachment metadata is not an object.")
+        attachment_id = attachment.get("id")
+        filename = attachment.get("fileName") or attachment.get("name")
+        item_id = item.get("id")
+        if not isinstance(item_id, str) or not item_id:
+            raise RuntimeError("Attachment metadata is missing: item identifier is unavailable.")
+        if not isinstance(attachment_id, str) or not attachment_id:
+            raise RuntimeError("Attachment metadata is missing: attachment identifier is unavailable.")
+        if not isinstance(filename, str) or not filename:
+            raise RuntimeError("Attachment metadata is missing: attachment filename is unavailable.")
         attachment_path = Path(attachment_downloader(attachment, item))
         if attachment_path.suffix == ".age":
             if not age_identity or not signing_keys:

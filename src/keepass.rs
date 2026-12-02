@@ -547,13 +547,14 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
                 let id = attachment
                     .get("id")
                     .and_then(Value::as_str)
-                    .or_else(|| attachment.get("fileName").and_then(Value::as_str))
-                    .unwrap_or("attachment");
+                    .filter(|id| !id.is_empty())
+                    .context("Attachment metadata is missing: attachment identifier is unavailable.")?;
                 let filename = attachment
                     .get("fileName")
                     .and_then(Value::as_str)
                     .or_else(|| attachment.get("name").and_then(Value::as_str))
-                    .unwrap_or(id);
+                    .filter(|name| !name.is_empty())
+                    .context("Attachment metadata is missing: attachment filename is unavailable.")?;
                 if let Some((name, data)) = attachments.get(id) {
                     entry.add_attachment(
                         if name.is_empty() { filename } else { name },

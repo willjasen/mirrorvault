@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sys
 import secrets
+import subprocess
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -64,6 +65,58 @@ def main() -> None:
         )
         if stripped_export["items"][0].get("attachments") != [{"id": "attachment-1", "fileName": "server.txt"}]:
             raise AssertionError("attachment metadata was not merged")
+
+        with patch.object(mirror, "require_unlocked_bitwarden_cli"), patch.object(
+            mirror.subprocess,
+            "run",
+            side_effect=subprocess.CalledProcessError(1, ["bw", "list", "items"]),
+        ):
+            try:
+                mirror.list_vaultwarden_items(cli="bw")
+            except RuntimeError as exc:
+                if "returned an error" not in str(exc):
+                    raise AssertionError(f"unexpected command failure: {exc}")
+            else:
+                raise AssertionError("bw list items failure was silently accepted")
+
+        with patch.object(mirror, "require_unlocked_bitwarden_cli"), patch.object(
+            mirror.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(
+                ["bw", "list", "items"], 0, stdout="{bad json", stderr=""
+            ),
+        ):
+            try:
+                mirror.list_vaultwarden_items(cli="bw")
+            except RuntimeError as exc:
+                if "malformed JSON" not in str(exc):
+                    raise AssertionError(f"unexpected malformed-output failure: {exc}")
+            else:
+                raise AssertionError("malformed bw list items JSON was silently accepted")
+
+        missing_id = {"items": [{"id": "server-item", "attachments": [{"fileName": "server.txt"}]}]}
+        try:
+            mirror.merge_attachment_metadata(
+                missing_id,
+                [{"id": "server-item", "attachments": [{"fileName": "server.txt"}]}],
+            )
+        except RuntimeError as exc:
+            if "identifier" not in str(exc):
+                raise AssertionError(f"unexpected missing-ID failure: {exc}")
+        else:
+            raise AssertionError("missing attachment identifier was silently accepted")
+
+        missing_filename = {"items": [{"id": "server-item", "attachments": [{"id": "attachment-1"}]}]}
+        try:
+            mirror.merge_attachment_metadata(
+                missing_filename,
+                [{"id": "server-item", "attachments": [{"id": "attachment-1"}]}],
+            )
+        except RuntimeError as exc:
+            if "filename" not in str(exc):
+                raise AssertionError(f"unexpected missing-filename failure: {exc}")
+        else:
+            raise AssertionError("missing attachment filename was silently accepted")
 
         encrypted_command_calls: list[Path] = []
 
