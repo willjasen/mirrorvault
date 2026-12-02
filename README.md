@@ -50,12 +50,11 @@ unsupported by the Rust CLI.
 
 ### Rust parity checks
 
-Run `cargo test` for synthetic CLI dry runs, passkey transfer/rejection, FIFO
-handoffs, server-status checks, and KeePass attachment/history extraction. Run
-`cargo test --test cli_parity -- --ignored` as well for reverse-backup tests
-using a mock Bitwarden CLI and real `age` (with `age-keygen -pq`).
-These exercise encrypted staging, cleanup, attachment recovery, group mapping,
-and preservation of empty and populated existing KDBX files.
+Run `cargo test --locked` for synthetic CLI dry runs, passkey transfer/rejection,
+FIFO handoffs, server-status checks, KeePass attachment/history extraction, and
+reverse-backup tests using native Rust post-quantum age encryption and a mock
+Bitwarden CLI. These exercise encrypted staging, cleanup, attachment recovery,
+group mapping, and preservation of empty and populated existing KDBX files.
 
 These mock tests are not a live bidirectional round trip. Attachment FIFO
 basenames are opaque and never contain KeePass filenames. The Bitwarden CLI
@@ -64,8 +63,8 @@ attachment uploads fail explicitly rather than upload with a misleading name.
 
 ### Opt-in Rust live round trip
 
-Run the self-contained local Docker environment (Docker Engine/Desktop and Compose
-are the only host requirements):
+Run the self-contained local Docker environment (Docker Engine/Desktop and
+Compose are the only host requirements):
 
 ```bash
 scripts/test_docker_roundtrip
@@ -154,8 +153,8 @@ install -m 600 sample.config.json config.json
 cargo build --release
 ```
 
-Install `bw`, plus `age` with `age-keygen -pq` support for encrypted staging.
-KeePassXC CLI and OpenSSL are not required.
+Install `bw`. The Rust CLI performs post-quantum age encryption natively and
+does not require `age`, `age-keygen`, `keepassxc-cli`, or `openssl`.
 
 Then fill in your `config.json` values or pass CLI flags directly. Shared
 Vaultwarden settings live under `global`; each entry in `keepass_databases`
@@ -183,10 +182,9 @@ Sensitive intermediate data is not intentionally stored on disk in plaintext.
 Vaultwarden JSON exports, downloaded Vaultwarden attachments, and KeePass XML
 imports are staged in `temp/` as `.age` files before use.
 
-For each staging run, the CLI generates a fresh post-quantum age identity with
-`age-keygen -pq`. The private identity is kept in memory only and is discarded
-when the run exits. Temporary sensitive payloads are encrypted and signed
-before being written under `temp/`.
+For every staging run, the CLI generates a fresh post-quantum age identity in
+memory. It is discarded when the run exits. Temporary sensitive payloads are
+encrypted and signed before being written under `temp/`.
 
 The Bitwarden CLI import requires a file path. The CLI decrypts the signed
 artifact only after verification and streams plaintext through a

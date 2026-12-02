@@ -1,3 +1,4 @@
+use age::secrecy::ExposeSecret;
 use anyhow::{Context, Result, bail};
 use p256::ecdsa::{
     Signature, SigningKey, VerifyingKey,
@@ -9,7 +10,7 @@ use rand_core::OsRng;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 pub fn validate_vaultwarden_url(url: &str) -> Result<()> {
@@ -49,38 +50,9 @@ pub fn normalized_server_url(url: &str) -> Result<String> {
 }
 
 pub fn generate_age_identity() -> Result<(String, String)> {
-    if !command_exists("age") || !command_exists("age-keygen") {
-        bail!("age and age-keygen are required for encrypted temp staging.");
-    }
-    let identity = Command::new("age-keygen")
-        .arg("-pq")
-        .output()
-        .context("failed to generate age identity")?;
-    if !identity.status.success() {
-        bail!(
-            "age-keygen must support post-quantum identities via `age-keygen -pq`. Install or upgrade age."
-        );
-    }
-    let identity_text = String::from_utf8(identity.stdout)?;
-    let mut child = Command::new("age-keygen")
-        .args(["-y", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("failed to derive age recipient")?;
-    write_child_stdin(
-        &mut child,
-        identity_text.as_bytes(),
-        "failed to provide age identity",
-    )?;
-    let recipient = child.wait_with_output()?;
-    if !recipient.status.success() {
-        bail!("failed to derive age recipient");
-    }
-    Ok((
-        identity_text,
-        String::from_utf8(recipient.stdout)?.trim().to_string(),
-    ))
+    let identity = age::pq::Identity::generate();
+    let recipient = identity.to_public().to_string();
+    Ok((identity.to_string().expose_secret().to_string(), recipient))
 }
 
 pub fn write_child_stdin(child: &mut Child, input: &[u8], context: &str) -> Result<()> {
@@ -322,38 +294,41 @@ fn signing_keys(key_dir: &Path, create: bool) -> Result<(SigningKey, VerifyingKe
 }
 
 pub fn encrypt_bytes(data: &[u8], encrypted_path: &Path, recipient: &str) -> Result<()> {
+    let recipient: age::pq::Recipient = recipient
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid post-quantum age recipient"))?;
+    let encryptor =
+        age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+            .context("age encryption setup failed")?;
+    let mut ciphertext = Vec::new();
+    let mut writer = encryptor
+        .wrap_output(&mut ciphertext)
+        .context("age encryption failed")?;
+    writer.write_all(data).context("age encryption failed")?;
+    writer.finish().context("age encryption failed")?;
     if let Some(parent) = encrypted_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut child = Command::new("age")
-        .args(["--encrypt", "-r", recipient, "-o"])
-        .arg(encrypted_path)
-        .stdin(Stdio::piped())
-        .spawn()?;
-    write_child_stdin(&mut child, data, "failed to provide plaintext to age")?;
-    if !child.wait()?.success() {
-        bail!("age encryption failed");
-    }
-    Ok(())
+    fs::write(encrypted_path, ciphertext).context("could not write encrypted artifact")
 }
 
 fn decrypt_file(encrypted_path: &Path, identity: &str) -> Result<Vec<u8>> {
-    let mut child = Command::new("age")
-        .args(["--decrypt", "-i", "-"])
-        .arg(encrypted_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    write_child_stdin(
-        &mut child,
-        identity.as_bytes(),
-        "failed to provide identity to age",
-    )?;
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        bail!("age decryption failed");
-    }
-    Ok(output.stdout)
+    let identity: age::pq::Identity = identity
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("AGE-SECRET-KEY-PQ-1"))
+        .context("post-quantum age identity not found")?
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid post-quantum age identity"))?;
+    let file = fs::File::open(encrypted_path).context("could not read encrypted artifact")?;
+    let decryptor = age::Decryptor::new(file).context("age decryption failed")?;
+    let mut reader = decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .context("age decryption failed")?;
+    let mut plaintext = Vec::new();
+    io::Read::read_to_end(&mut reader, &mut plaintext).context("age decryption failed")?;
+    Ok(plaintext)
 }
 
 pub fn sign_file(path: &Path, key_dir: &Path) -> Result<()> {
@@ -393,6 +368,7 @@ pub fn decrypt_verified_file(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
 
     #[test]
     fn handoff_name_blocks_path_traversal() {
@@ -715,5 +691,38 @@ mod tests {
         fs::write(&private, &pkcs8.stdout).unwrap();
         sign_file(&artifact, &key_dir).unwrap();
         verify_signature(&artifact, &key_dir).unwrap();
+    }
+
+    #[test]
+    fn native_pq_age_round_trips_and_rejects_tampering_and_wrong_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let key_dir = root.path().join("keys");
+        let artifact = root.path().join("artifact.age");
+        let (identity, recipient) = generate_age_identity().unwrap();
+        assert!(identity.starts_with("AGE-SECRET-KEY-PQ-1"));
+        assert!(recipient.starts_with("age1pq1"));
+        encrypt_bytes(b"synthetic payload", &artifact, &recipient).unwrap();
+        sign_file(&artifact, &key_dir).unwrap();
+        assert_eq!(
+            decrypt_verified_file(&artifact, &identity, &key_dir).unwrap(),
+            b"synthetic payload"
+        );
+
+        let (other, _) = generate_age_identity().unwrap();
+        assert!(decrypt_verified_file(&artifact, &other, &key_dir).is_err());
+
+        let mut bytes = fs::read(&artifact).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&artifact, bytes).unwrap();
+        assert!(decrypt_verified_file(&artifact, &identity, &key_dir).is_err());
+    }
+
+    #[test]
+    fn classical_recipients_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let artifact = root.path().join("artifact.age");
+        let classical = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+        assert!(encrypt_bytes(b"x", &artifact, &classical).is_err());
+        assert!(!artifact.exists());
     }
 }

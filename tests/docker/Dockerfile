@@ -1,7 +1,3 @@
-FROM golang:1.25-bookworm AS age
-RUN go install filippo.io/age/cmd/age@v1.3.1 \
-    && go install filippo.io/age/cmd/age-keygen@v1.3.1
-
 FROM rust:1-bookworm AS rust
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
@@ -15,11 +11,10 @@ RUN cargo build --locked --release \
 
 FROM node:22-bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates openssl keepassxc \
+    && apt-get install -y --no-install-recommends ca-certificates openssl \
     && rm -rf /var/lib/apt/lists/* \
     && npm install --global @bitwarden/cli@2025.12.0 selfsigned@3.0.1 \
     && npm cache clean --force
-COPY --from=age /go/bin/age /go/bin/age-keygen /usr/local/bin/
 COPY --from=rust /build/target/release/mirrorvault /usr/local/bin/mirrorvault
 COPY --from=rust /live-round-trip /usr/local/bin/live-round-trip
 COPY tests/docker/run.mjs /opt/run.mjs

@@ -1238,7 +1238,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires age with post-quantum support and openssl"]
     fn keepass_xml_is_encrypted_in_staging_and_streamed_without_plaintext_files() {
         use std::os::unix::fs::PermissionsExt;
 
