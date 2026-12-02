@@ -1,5 +1,6 @@
 import http.client
 import json
+import ssl
 import subprocess
 import threading
 import unittest
@@ -228,6 +229,102 @@ class WebFrontendTests(unittest.TestCase):
             response.read()
             connection.close()
         finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_home_page_allows_https_probes_and_exposes_url_status(self):
+        server = web_frontend.FrontendServer("127.0.0.1", 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            connection = http.client.HTTPConnection(
+                "127.0.0.1", server.server_port, timeout=3
+            )
+            connection.request(
+                "GET",
+                "/",
+                headers={"Host": f"127.0.0.1:{server.server_port}"},
+            )
+            response = connection.getresponse()
+            page = response.read().decode("utf-8")
+            self.assertEqual(response.status, 200)
+            self.assertIn("id=\"vaultwarden-url-status\"", page)
+            self.assertIn('mode: "no-cors"', page)
+            self.assertIn("https:", response.getheader("Content-Security-Policy"))
+            connection.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_https_fallback_uses_verified_connection_without_following_redirects(self):
+        with patch.object(web_frontend.http.client, "HTTPSConnection") as factory:
+            web_frontend.check_vaultwarden_origin("https://vault.example.com:8443")
+
+        factory.assert_called_once_with("vault.example.com", port=8443, timeout=5)
+        connection = factory.return_value
+        connection.request.assert_called_once_with("GET", "/")
+        connection.getresponse.assert_called_once_with()
+        connection.close.assert_called_once_with()
+
+    def test_https_fallback_rejects_invalid_origins_and_closes_failed_connections(self):
+        for origin in (
+            "http://vault.example.com",
+            "https://user:password@vault.example.com",
+            "https://vault.example.com/path",
+            "https://vault.example.com:0",
+            "https://vault.example.com:bad",
+            None,
+        ):
+            with self.subTest(origin=origin):
+                with patch.object(web_frontend.http.client, "HTTPSConnection") as factory:
+                    with self.assertRaises(ValueError):
+                        web_frontend.check_vaultwarden_origin(origin)
+                    factory.assert_not_called()
+        with patch.object(web_frontend.http.client, "HTTPSConnection") as factory:
+            factory.return_value.request.side_effect = ssl.SSLError("untrusted")
+            with self.assertRaises(ssl.SSLError):
+                web_frontend.check_vaultwarden_origin("https://vault.example.com")
+            factory.return_value.close.assert_called_once_with()
+
+    def test_https_fallback_endpoint_requires_authorization_and_reports_failures(self):
+        server = web_frontend.FrontendServer("127.0.0.1", 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", server.server_port, timeout=3
+        )
+        headers = {
+            "Host": f"127.0.0.1:{server.server_port}",
+            "Origin": f"http://127.0.0.1:{server.server_port}",
+            "Content-Type": "application/json",
+            "X-Request-Token": server.request_token,
+        }
+        try:
+            body = json.dumps({"origin": "https://vault.example.com"})
+            with patch.object(web_frontend, "check_vaultwarden_origin") as check:
+                connection.request(
+                    "POST", "/api/check-vaultwarden", body, {**headers, "X-Request-Token": ""}
+                )
+                response = connection.getresponse()
+                self.assertEqual(response.status, 403)
+                response.read()
+                check.assert_not_called()
+
+                connection.request("POST", "/api/check-vaultwarden", body, headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.loads(response.read()), {"connected": True})
+                check.assert_called_once_with("https://vault.example.com")
+
+                check.side_effect = ssl.SSLError("untrusted")
+                connection.request("POST", "/api/check-vaultwarden", body, headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 502)
+                self.assertNotIn("untrusted", response.read().decode())
+        finally:
+            connection.close()
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)
