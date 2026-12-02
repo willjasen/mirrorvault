@@ -24,7 +24,9 @@ fn require(url: &str) {
 }
 
 fn run(args: &[&str], bw: &str) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_mirrorvault"));
+    let binary = std::env::var("MIRRORVAULT_TEST_BINARY")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_mirrorvault").to_string());
+    let mut command = Command::new(binary);
     command.args(args).env("BW_CLI", bw);
     if let Ok(session) = std::env::var("BW_SESSION") {
         command.env("BW_SESSION", session);
@@ -101,6 +103,56 @@ fn rust_live_round_trip_import_attachment_and_preserve_destinations() {
     )
     .unwrap();
 
+    let passkey_source = root.path().join("passkey.kdbx");
+    let mut passkey_database = Database::new();
+    {
+        let mut root = passkey_database.root_mut();
+        let mut entry = root.add_entry();
+        entry.set_unprotected(fields::TITLE, "Synthetic unsupported passkey");
+        entry.set_unprotected("KPEX_PASSKEY_CREDENTIAL_ID", "synthetic-credential-id");
+        entry.set_protected("KPEX_PASSKEY_PRIVATE_KEY_PEM", "synthetic-not-a-real-key");
+    }
+    save_database(&passkey_source, &mut passkey_database);
+    let before_passkey = bw_json(&bw, &["list", "items", "--raw"]);
+    let output = run(
+        &[
+            "--dry-run",
+            "--config-file",
+            config.to_str().unwrap(),
+            "--db",
+            passkey_source.to_str().unwrap(),
+            "--password",
+            PASSWORD,
+        ],
+        &bw,
+    );
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["databases"][0]["summary"]["with_passkeys"], 1);
+    for route in ["--bw-cli", "--bw-attachments"] {
+        let output = run(
+            &[
+                route,
+                "--config-file",
+                config.to_str().unwrap(),
+                "--db",
+                passkey_source.to_str().unwrap(),
+                "--password",
+                PASSWORD,
+                "--vault-url",
+                &url,
+            ],
+            &bw,
+        );
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.to_lowercase().contains("passkey"));
+        assert!(!stderr.contains("synthetic-not-a-real-key"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("synthetic-not-a-real-key"));
+        assert_eq!(bw_json(&bw, &["list", "items", "--raw"]), before_passkey);
+        assert!(!temp.exists() || fs::read_dir(&temp).unwrap().next().is_none());
+    }
+
     let output = run(
         &[
             "--bw-cli",
@@ -147,19 +199,38 @@ fn rust_live_round_trip_import_attachment_and_preserve_destinations() {
         .iter()
         .filter(|item| {
             item.get("name").and_then(Value::as_str) == Some(TITLE)
-                && item
-                    .pointer("/login/username")
-                    .and_then(Value::as_str)
-                    == Some(USERNAME)
+                && item.pointer("/login/username").and_then(Value::as_str) == Some(USERNAME)
         })
         .collect();
     assert_eq!(matched.len(), 1);
-    assert!(
+    assert_eq!(
         matched[0]
-            .get("attachments")
-            .and_then(Value::as_array)
-            .is_some_and(|attachments| !attachments.is_empty())
+            .pointer("/login/password")
+            .and_then(Value::as_str),
+        Some("synthetic-live-password")
     );
+    assert_eq!(
+        matched[0]
+            .pointer("/login/uris/0/uri")
+            .and_then(Value::as_str),
+        Some("https://example.invalid")
+    );
+    let attachments = matched[0]["attachments"].as_array().unwrap();
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0]["fileName"], "opaque-synthetic-attachment");
+    let downloaded = Command::new(&bw)
+        .args([
+            "get",
+            "attachment",
+            attachments[0]["id"].as_str().unwrap(),
+            "--itemid",
+            matched[0]["id"].as_str().unwrap(),
+            "--raw",
+        ])
+        .output()
+        .unwrap();
+    assert!(downloaded.status.success());
+    assert_eq!(downloaded.stdout, ATTACHMENT);
 
     for populated in [false, true] {
         let destination = root.path().join(if populated {
@@ -200,17 +271,23 @@ fn rust_live_round_trip_import_attachment_and_preserve_destinations() {
         assert_eq!(fs::read(&destination).unwrap(), before);
 
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        let backup =
-            PathBuf::from(report["databases"][0]["planned_backup"].as_str().unwrap());
+        let backup = PathBuf::from(report["databases"][0]["planned_backup"].as_str().unwrap());
         assert_ne!(backup, destination);
         assert!(backup.exists());
-        let restored =
-            mirrorvault::keepass::open_database(&backup, BACKUP_PASSWORD, None).unwrap();
-        assert!(
-            restored
-                .root()
-                .entries()
-                .any(|entry| entry.get_title() == Some(TITLE))
-        );
+        let restored = mirrorvault::keepass::open_database(&backup, BACKUP_PASSWORD, None).unwrap();
+        let root_group = restored.root();
+        let entries: Vec<_> = root_group
+            .entries()
+            .filter(|entry| entry.get_title() == Some(TITLE))
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].get_username(), Some(USERNAME));
+        assert_eq!(entries[0].get_password(), Some("synthetic-live-password"));
+        assert_eq!(entries[0].get_url(), Some("https://example.invalid"));
+        let restored_attachments: Vec<_> = entries[0].attachments_named().collect();
+        assert_eq!(restored_attachments.len(), 1);
+        assert_eq!(restored_attachments[0].0, "opaque-synthetic-attachment");
+        assert_eq!(restored_attachments[0].1.get(), ATTACHMENT);
+        assert!(fs::read_dir(&temp).unwrap().next().is_none());
     }
 }

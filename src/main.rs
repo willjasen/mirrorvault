@@ -453,7 +453,11 @@ fn attach_preserved_data(
         serde_json::from_slice(&output.stdout).context("invalid Bitwarden item JSON")?;
     let mut candidates: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
     for item in imported {
-        if org_id.is_none() && item.get("organizationId").is_some() {
+        if org_id.is_none()
+            && item
+                .get("organizationId")
+                .is_some_and(|value| !value.is_null())
+        {
             continue;
         }
         let login = item.get("login").and_then(|v| v.as_object());

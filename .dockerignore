@@ -1,0 +1,9 @@
+**
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!tests/
+!tests/live_round_trip.rs
+!tests/docker/
+!tests/docker/**

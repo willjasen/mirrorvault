@@ -1,0 +1,29 @@
+services:
+  vaultwarden:
+    image: vaultwarden/server:1.35.0
+    network_mode: none
+    environment:
+      SIGNUPS_ALLOWED: "true"
+      DOMAIN: https://localhost:8443
+      ROCKET_ADDRESS: 127.0.0.1
+      ROCKET_PORT: "8080"
+      LOG_LEVEL: error
+    tmpfs:
+      - /data:mode=0700
+    logging:
+      driver: none
+
+  test:
+    image: mirrorvault-roundtrip-test:local
+    build:
+      context: ../..
+      dockerfile: tests/docker/Dockerfile
+    network_mode: service:vaultwarden
+    depends_on:
+      - vaultwarden
+    environment:
+      TMPDIR: /work
+      BITWARDENCLI_APPDATA_DIR: /work/bw
+    tmpfs:
+      - /work:mode=0700
+      - /tmp:mode=0700
