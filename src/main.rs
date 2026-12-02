@@ -19,8 +19,6 @@ struct Cli {
     #[arg(long)]
     db_dir: Option<PathBuf>,
     #[arg(long)]
-    password: Option<String>,
-    #[arg(long)]
     key_file: Option<PathBuf>,
     #[arg(long)]
     output_dir: Option<PathBuf>,
@@ -28,8 +26,6 @@ struct Cli {
     dry_run: bool,
     #[arg(long)]
     vault_url: Option<String>,
-    #[arg(long)]
-    api_key: Option<String>,
     #[arg(long)]
     org_name: Option<String>,
     #[arg(long)]
@@ -402,10 +398,7 @@ fn source_databases(
                 sources.push(SourceDatabase {
                     config_index,
                     path,
-                    password: cli
-                        .password
-                        .clone()
-                        .or_else(|| config::database_value(&database, globals, "keepass_password"))
+                    password: config::database_value(&database, globals, "keepass_password")
                         .unwrap_or_default(),
                     key_file: cli.key_file.clone().or_else(|| {
                         config::database_value(&database, globals, "keepass_key_file")
@@ -936,10 +929,7 @@ fn run() -> Result<()> {
         .vault_url
         .clone()
         .or_else(|| config::value(globals, "vaultwarden_url"));
-    let api_key = cli
-        .api_key
-        .clone()
-        .or_else(|| config::value(globals, "vaultwarden_api_key"));
+    let api_key = config::value(globals, "vaultwarden_api_key");
     let bw = config::value(globals, "bw_cli").unwrap_or_else(|| "bw".to_string());
     let temp_dir = config::value(globals, "temp_dir")
         .map(PathBuf::from)
@@ -975,14 +965,11 @@ fn run() -> Result<()> {
                     .unwrap_or_else(|| (index + 1).to_string())
             );
             let export_name = export_name(database, globals, &label);
-            let password = cli
-                .password
-                .clone()
-                .or_else(|| config::database_value(database, globals, "keepass_password"))
-                .unwrap_or_default();
+            let password =
+                config::database_value(database, globals, "keepass_password").unwrap_or_default();
             if password.is_empty() {
                 bail!(
-                    "Set keepass_password for database {} or pass --password for the backup KDBX.",
+                    "Set keepass_password for database {} in encrypted configuration.",
                     label
                 );
             }
@@ -1380,7 +1367,7 @@ esac
     }
 
     #[test]
-    fn resolves_each_database_paths_and_credentials_with_cli_precedence() {
+    fn resolves_each_database_paths_and_credentials_with_nonsecret_cli_precedence() {
         let directory = tempfile::tempdir().unwrap();
         let first = directory.path().join("first.kdbx");
         let second = directory.path().join("second.kdbx");
@@ -1418,15 +1405,11 @@ esac
         assert_eq!(sources[2].organization_id.as_deref(), Some("org-id"));
 
         let mut cli = default_cli();
-        cli.password = Some("cli-password".to_string());
         cli.key_file = Some(PathBuf::from("cli.key"));
         cli.org_name = Some("CLI Org".to_string());
         let overridden = source_databases(&cli, &databases, &globals).unwrap();
-        assert!(
-            overridden
-                .iter()
-                .all(|source| source.password == "cli-password")
-        );
+        assert_eq!(overridden[0].password, "first-password");
+        assert_eq!(overridden[2].password, "second-password");
         assert!(
             overridden
                 .iter()

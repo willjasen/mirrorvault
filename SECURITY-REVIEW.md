@@ -2,24 +2,24 @@
 
 ## Summary
 
-A security review found 1 issue in the existing repository.
+A security review previously found one high-severity issue: the CLI accepted
+KeePass passwords and Vaultwarden API keys as command-line arguments. The
+secret-bearing CLI options have been removed. Secrets must now come from the
+age-encrypted configuration or the web interface's stdin handoff.
 
 | # | Severity | File | Lines | Vulnerability | Confidence |
 |---|----------|------|-------|---------------|------------|
-| 1 | 🟠 HIGH | scripts/mirror_keepass_to_vaultwarden.py | 1439, 1444 | KeePass passwords and Vaultwarden API keys are accepted as command-line arguments, exposing secrets in process listings and shell history. | 9/10 |
+| 1 | ✅ FIXED | src/main.rs | CLI options | Secret-bearing `--password` and `--api-key` CLI options removed; secrets are read from encrypted configuration instead. | 9/10 |
 
-## Finding 1: Secrets supplied through command-line arguments
+## Finding 1: Secrets supplied through CLI arguments — fixed
 
-**Location:** `scripts/mirror_keepass_to_vaultwarden.py:1439,1444`
+The Rust CLI no longer defines `--password` or `--api-key`. KeePass passwords
+and Vaultwarden API keys are read from the age-encrypted config, and the web
+frontend continues to pass run configuration over stdin rather than argv.
 
-The CLI defines `--password` and `--api-key` arguments whose values are visible in process listings and can be written to shell history. The README's example also demonstrates embedding both secrets directly in a shell command.
+**Verification:**
 
-**Evidence:**
-
-- `--password` is declared at `scripts/mirror_keepass_to_vaultwarden.py:1439`.
-- `--api-key` is declared at `scripts/mirror_keepass_to_vaultwarden.py:1444`.
-- The README example passes both values on the command line at `README.md:109,112`.
-
-**Remediation:**
-
-Avoid accepting secrets in `argv`. Prefer secure interactive prompts or the existing owner-only config-file mechanism, and remove README examples that put secrets directly in shell commands.
+- `src/main.rs` resolves both values only from encrypted configuration.
+- `tests/cli_parity.rs` checks that the CLI help no longer advertises either
+  secret-bearing option.
+- The direct CLI example in `README.md` no longer places a password in argv.

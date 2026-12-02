@@ -5,7 +5,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use keepass::{Database, DatabaseKey, db::fields};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -28,12 +28,31 @@ fn require(url: &str) {
     ));
 }
 
-fn run(args: &[&str], bw: &str) -> Output {
+fn run(args: &[&str], bw: &str, password: &str) -> Output {
+    let identity = test_config_identity();
+    let config_file = args
+        .windows(2)
+        .find(|pair| pair[0] == "--config-file")
+        .map(|pair| Path::new(pair[1]))
+        .unwrap();
+    let config_data = mirrorvault::security::decrypt_file(config_file, identity).unwrap();
+    let mut config: Value = serde_json::from_slice(&config_data).unwrap();
+    config
+        .as_object_mut()
+        .unwrap()
+        .entry("global")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .unwrap()
+        .insert("keepass_password".to_string(), json!(password));
+    mirrorvault::config::save_config(config_file, &serde_json::to_vec(&config).unwrap(), identity)
+        .unwrap();
+
     let binary = std::env::var("MIRRORVAULT_TEST_BINARY")
         .unwrap_or_else(|_| env!("CARGO_BIN_EXE_mirrorvault").to_string());
     let mut command = Command::new(binary);
     command.args(args).env("BW_CLI", bw);
-    command.env("MIRRORVAULT_CONFIG_IDENTITY", test_config_identity());
+    command.env("MIRRORVAULT_CONFIG_IDENTITY", identity);
     if let Ok(session) = std::env::var("BW_SESSION") {
         command.env("BW_SESSION", session);
     }
@@ -158,10 +177,9 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
             config.to_str().unwrap(),
             "--db",
             source.to_str().unwrap(),
-            "--password",
-            PASSWORD,
         ],
         &bw,
+        PASSWORD,
     );
     assert!(
         output.status.success(),
@@ -198,12 +216,11 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
             config.to_str().unwrap(),
             "--db",
             supported_passkey_source.to_str().unwrap(),
-            "--password",
-            PASSWORD,
             "--vault-url",
             &url,
         ],
         &bw,
+        PASSWORD,
     );
     assert!(
         supported_output.status.success(),
@@ -250,10 +267,9 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
             config.to_str().unwrap(),
             "--db",
             passkey_source.to_str().unwrap(),
-            "--password",
-            PASSWORD,
         ],
         &bw,
+        PASSWORD,
     );
     assert!(output.status.success());
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -266,12 +282,11 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
                 config.to_str().unwrap(),
                 "--db",
                 passkey_source.to_str().unwrap(),
-                "--password",
-                PASSWORD,
                 "--vault-url",
                 &url,
             ],
             &bw,
+            PASSWORD,
         );
         assert!(!output.status.success());
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -289,12 +304,11 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
             config.to_str().unwrap(),
             "--db",
             source.to_str().unwrap(),
-            "--password",
-            PASSWORD,
             "--vault-url",
             &url,
         ],
         &bw,
+        PASSWORD,
     );
     assert!(
         output.status.success(),
@@ -310,12 +324,11 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
             config.to_str().unwrap(),
             "--db",
             source.to_str().unwrap(),
-            "--password",
-            PASSWORD,
             "--vault-url",
             &url,
         ],
         &bw,
+        PASSWORD,
     );
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
@@ -424,8 +437,6 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
                 "--vaultwarden-to-keepass",
                 "--config-file",
                 config.to_str().unwrap(),
-                "--password",
-                BACKUP_PASSWORD,
                 "--backup-db",
                 destination.to_str().unwrap(),
                 "--output-dir",
@@ -434,6 +445,7 @@ fn rust_live_round_trip_maps_folders_and_preserves_destinations_with_fail_closed
                 &url,
             ],
             &bw,
+            BACKUP_PASSWORD,
         );
         assert!(
             output.status.success(),
