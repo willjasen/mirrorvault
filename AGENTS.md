@@ -7,6 +7,11 @@
   considered in the work and its validation. Preserve in-progress changes; do
   not reset, discard, or overwrite them to sync. If the merge is unsafe or
   conflicts cannot be resolved confidently, stop and report the blocker.
+- When working on a GitHub issue, post concise, meaningful comments on that
+  issue at the start of work, on substantive progress or blockers, and when
+  work is complete. During active work, post a meaningful update at least every
+  five minutes so other tasks can tell the issue is being worked on; avoid
+  repetitive comments that add no new information.
 - Never write sensitive plaintext to disk. Sensitive data includes credentials,
   Vaultwarden exports, KeePass XML or JSON, passwords and history, attachment
   contents, and sensitive attachment names or metadata.
