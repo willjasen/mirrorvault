@@ -1,5 +1,9 @@
 # Strongbox/Keepass to Vaultwarden migration plan
 
+> Historical design notes. The Python prototype described below has been
+> removed; current implementation and supported behavior are documented in the
+> repository README.
+
 ## Goal
 
 Move the contents of a Strongbox/Keepass database into Vaultwarden at `https://vault.risk-mermaid.ts.net` while preserving all meaningful data, especially:
@@ -33,12 +37,11 @@ This is not a simple one-time export; it is a fidelity-preserving migration and 
    - TOTP/secrets
    - nested groups / folders
 
-Useful source extraction options:
+Useful source extraction options considered at the time:
 
 - KeepassXC CLI (preferred when available):
   - `keepassxc-cli export <db.kdbx> --format xml --output export.xml`
   - `keepassxc-cli export <db.kdbx> --format csv --output export.csv`
-- Python + `pykeepass` for structured access to items, attachments, and history without manual XML parsing.
 - Strongbox export if direct file export is available, but verify whether it preserves history and attachments.
 
 Important: do not import from a simple CSV alone. CSV is usable for a first-pass import, but it loses full fidelity. To keep history and attachments, parse the KDBX data structurally and persist a richer intermediate representation.
@@ -180,13 +183,14 @@ The safest path is a two-layer migration:
 
 This approach gives you the best chance of keeping both current data and historical fidelity without relying on a single import format that drops revision metadata.
 
-## Suggested next step
+## Historical suggested next step
 
-Create a local importer project in the repo that:
+The initial proposal was to create a local importer that:
 
-- reads `.kdbx` via `pykeepass`
+- reads `.kdbx` structurally
 - exports each item to JSON
 - stores attachments and history in a versioned staging directory
 - generates a Vaultwarden-compatible batch import manifest
 
-That will let us run the migration iteratively and verify data integrity before touching the live server.
+This plan was superseded by the Rust CLI. See the repository README for current
+capabilities and limitations.

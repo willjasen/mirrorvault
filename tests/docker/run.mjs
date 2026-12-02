@@ -144,8 +144,8 @@ async function main() {
   };
   delete testEnv.BW_PASSWORD;
   await command("live-round-trip", ["--ignored", "--exact",
-    "rust_live_round_trip_import_attachment_and_preserve_destinations"], testEnv, true);
-  console.log("PASS: KeePass import, live fields/attachments/passkeys, reverse backups, unchanged destinations, and unsupported-passkey rejection.");
+    "rust_live_round_trip_import_and_preserve_destinations"], testEnv, true);
+  console.log("PASS: KeePass import, attachment-upload refusal, reverse attachment recovery/backups, unchanged destinations, and passkey checks.");
 }
 
 for (const signal of ["SIGTERM", "SIGINT"]) {

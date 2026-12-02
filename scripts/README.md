@@ -1,15 +1,11 @@
 # Scripts
 
-## Utility
+- [`mirror_keepass_to_vaultwarden`](mirror_keepass_to_vaultwarden) — builds
+  and runs the Rust CLI.
+- [`test_docker_roundtrip`](test_docker_roundtrip) — provisions a disposable
+  local Vaultwarden instance and runs the Rust live integration test. Requires
+  Docker Engine/Desktop and Compose; no existing vault or credentials are
+  used. Containers and memory-backed test data are removed automatically.
 
-- [`mirror_keepass_to_vaultwarden.py`](mirror_keepass_to_vaultwarden.py) — inspect KeePass databases, stage encrypted validation exports, import through Bitwarden CLI, synchronize attachments/history, or back up Vaultwarden into KeePass. Inputs are configured with `config.json` or command-line options; requires Python dependencies plus KeePassXC CLI and, for live import/export, Bitwarden CLI, age, and OpenSSL. Run `python scripts/mirror_keepass_to_vaultwarden.py --help` for options.
-
-## Tests
-
-- [`tests/test_passkey_detection.py`](tests/test_passkey_detection.py) — synthetic encrypted KDBX passkey detection, safe warnings, dry-run counts, and refusal before network/staging on live import paths. Run with `PYTHONPATH=scripts python scripts/tests/test_passkey_detection.py`.
-- [`tests/test_vaultwarden_to_keepass_preserves_existing.py`](tests/test_vaultwarden_to_keepass_preserves_existing.py) — synthetic reverse-sync backup creation for empty and populated KDBX files; verifies existing files remain unchanged and imported entries land in separate backups. Run with `PYTHONPATH=scripts python scripts/tests/test_vaultwarden_to_keepass_preserves_existing.py`.
-- [`tests/test_vaultwarden_roundtrip.py`](tests/test_vaultwarden_roundtrip.py) — isolated-server integration test that creates an encrypted KeePass database with a random password, syncs it through the real Bitwarden CLI, verifies the Vaultwarden item, and exports back to empty and populated KeePass destinations without overwriting either. Run inside Docker with an unlocked isolated CLI session and `VAULTWARDEN_TEST_URL` set to a local HTTPS endpoint.
-- [`test_age_temp_encryption.py`](test_age_temp_encryption.py) — encrypted temporary artifact creation, verification, and cleanup properties. Run with `python scripts/test_age_temp_encryption.py`.
-- [`test_security_controls.py`](test_security_controls.py) — FIFO handoff safety, HTTPS checks, config permissions, server matching, and dry-run restrictions. Run with `PYTHONPATH=scripts python scripts/test_security_controls.py`.
-- [`test_vaultwarden_export_cleanup.py`](test_vaultwarden_export_cleanup.py) — Vaultwarden JSON export cleanup in dry-run and backup flows. Run with `PYTHONPATH=scripts python scripts/test_vaultwarden_export_cleanup.py`.
-- [`test_vaultwarden_keepass_groups.py`](test_vaultwarden_keepass_groups.py) — Vaultwarden folders/collections and attachment metadata in KeePass backups. Run with `PYTHONPATH=scripts python scripts/test_vaultwarden_keepass_groups.py`.
+Run `cargo test` for the offline suite. The live test can also be run in the
+disposable Docker environment with `scripts/test_docker_roundtrip`.
