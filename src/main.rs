@@ -572,7 +572,7 @@ fn backup_output_dir(cli: &Cli, globals: &BTreeMap<String, Value>) -> PathBuf {
 fn merge_attachment_metadata(
     vault_export: &mut serde_json::Value,
     live_items: &[serde_json::Value],
-) {
+) -> Result<()> {
     let live_by_id: BTreeMap<String, &serde_json::Value> = live_items
         .iter()
         .filter_map(|item| {
@@ -581,18 +581,55 @@ fn merge_attachment_metadata(
                 .map(|id| (id.to_string(), item))
         })
         .collect();
-    if let Some(items) = vault_export.get_mut("items").and_then(|v| v.as_array_mut()) {
-        for item in items {
-            if let Some(id) = item.get("id").and_then(|v| v.as_str())
-                && let Some(live) = live_by_id.get(id)
-                && let Some(attachments) = live.get("attachments")
+    for live in live_items {
+        if let Some(attachments) = live.get("attachments") {
+            let Some(list) = attachments.as_array() else {
+                bail!("Attachment metadata retrieval failed: attachments metadata is not an array.");
+            };
+            if !list.is_empty()
+                && live.get("id").and_then(|v| v.as_str()).is_none()
             {
-                item.as_object_mut()
-                    .unwrap()
-                    .insert("attachments".to_string(), attachments.clone());
+                bail!("Attachment metadata retrieval failed: an attachment-bearing item has no identifier.");
+            }
+            for attachment in list {
+                if attachment.get("id").and_then(|v| v.as_str()).is_none() {
+                    bail!("Attachment metadata retrieval failed: attachment identifier is missing.");
+                }
+                let filename = attachment
+                    .get("fileName")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| attachment.get("name").and_then(|v| v.as_str()));
+                if filename.is_none() {
+                    bail!("Attachment metadata retrieval failed: attachment filename is missing.");
+                }
             }
         }
     }
+    if let Some(items) = vault_export.get_mut("items").and_then(|v| v.as_array_mut()) {
+        for item in items {
+            let existing = item.get("attachments");
+            if let Some(existing) = existing {
+                let Some(list) = existing.as_array() else {
+                    bail!("Attachment metadata retrieval failed: exported attachment metadata is not an array.");
+                };
+                if !list.is_empty() && item.get("id").and_then(|v| v.as_str()).is_none() {
+                    bail!("Attachment metadata retrieval failed: an attachment-bearing exported item has no identifier.");
+                }
+            }
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                if let Some(live) = live_by_id.get(id)
+                    && let Some(attachments) = live.get("attachments")
+                {
+                    item.as_object_mut()
+                        .unwrap()
+                        .insert("attachments".to_string(), attachments.clone());
+                } else if existing.and_then(|v| v.as_array()).is_some_and(|list| !list.is_empty()) {
+                    bail!("Attachment metadata retrieval failed: attachment metadata is unavailable for an exported item.");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn reverse_backup(
@@ -671,11 +708,12 @@ fn reverse_backup(
         let listed = Command::new(&list_command[0])
             .args(&list_command[1..])
             .output()?;
-        if listed.status.success()
-            && let Ok(live_items) = serde_json::from_slice::<Vec<serde_json::Value>>(&listed.stdout)
-        {
-            merge_attachment_metadata(&mut vault_export, &live_items);
+        if !listed.status.success() {
+            bail!("Attachment metadata retrieval failed: `bw list items` returned an error.");
         }
+        let live_items = serde_json::from_slice::<Vec<serde_json::Value>>(&listed.stdout)
+            .context("Attachment metadata retrieval failed: `bw list items` returned malformed JSON.")?;
+        merge_attachment_metadata(&mut vault_export, &live_items)?;
         if resolved_org_id.is_none() {
             if let Some(items) = vault_export.get_mut("items").and_then(|v| v.as_array_mut()) {
                 items.retain(|item| {
@@ -706,10 +744,10 @@ fn reverse_backup(
                         let attachment_id = attachment
                             .get("id")
                             .and_then(|v| v.as_str())
-                            .or_else(|| attachment.get("fileName").and_then(|v| v.as_str()))
-                            .unwrap_or("");
-                        if attachment_id.is_empty() || item_id.is_empty() {
-                            continue;
+                            .filter(|id| !id.is_empty())
+                            .context("Attachment metadata is missing: attachment identifier is unavailable.")?;
+                        if item_id.is_empty() {
+                            bail!("Attachment metadata is missing: item identifier is unavailable.");
                         }
                         let mut command = vec![
                             bw.to_string(),
@@ -741,7 +779,8 @@ fn reverse_backup(
                             .get("fileName")
                             .and_then(|v| v.as_str())
                             .or_else(|| attachment.get("name").and_then(|v| v.as_str()))
-                            .unwrap_or(attachment_id);
+                            .filter(|name| !name.is_empty())
+                            .context("Attachment metadata is missing: attachment filename is unavailable.")?;
                         attachment_data
                             .insert(attachment_id.to_string(), (filename.to_string(), plaintext));
                     }
@@ -994,6 +1033,29 @@ mod tests {
 
     fn default_cli() -> Cli {
         Cli::try_parse_from(["mirrorvault"]).unwrap()
+    }
+
+    #[test]
+    fn reverse_backup_rejects_missing_attachment_metadata() {
+        let mut export = serde_json::json!({
+            "items": [{
+                "id": "item-1",
+                "attachments": [{"fileName": "fixture.txt"}]
+            }]
+        });
+        let live = vec![serde_json::json!({
+            "id": "item-1",
+            "attachments": [{"fileName": "fixture.txt"}]
+        })];
+        let error = merge_attachment_metadata(&mut export, &live).unwrap_err();
+        assert!(error.to_string().contains("attachment identifier"));
+
+        let live = vec![serde_json::json!({
+            "id": "item-1",
+            "attachments": [{"id": "attachment-1"}]
+        })];
+        let error = merge_attachment_metadata(&mut export, &live).unwrap_err();
+        assert!(error.to_string().contains("filename"));
     }
 
     #[test]
