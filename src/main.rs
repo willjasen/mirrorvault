@@ -897,7 +897,11 @@ fn run() -> Result<()> {
     if cli.bw_attachments && cli.bw_cli {
         bail!("--bw-attachments and --bw-cli are separate workflows; run them separately.");
     }
-    let config = config::load_config(&cli.config_file)?;
+    let config = if cli.config_file == Path::new("-") {
+        config::load_config_from_stdin()?
+    } else {
+        config::load_config(&cli.config_file)?
+    };
     let globals = &config.global;
     let databases = config::configured_databases(&config);
     let mode = Mode::resolve(config::value(globals, "mode").as_deref(), &cli)?;
