@@ -777,6 +777,9 @@ fn main() -> Result<()> {
     if cli.bw_attachments && cli.dry_run {
         bail!("--bw-attachments cannot be combined with --dry-run.");
     }
+    if cli.bw_cli && cli.dry_run {
+        bail!("--bw-cli cannot be combined with --dry-run.");
+    }
     if cli.bw_attachments && cli.bw_cli {
         bail!("--bw-attachments and --bw-cli are separate workflows; run them separately.");
     }
@@ -915,9 +918,6 @@ fn main() -> Result<()> {
     }
 
     if cli.bw_cli {
-        if cli.dry_run {
-            bail!("--bw-cli cannot be combined with --dry-run.");
-        }
         validate_source_cardinality(&sources, "--bw-cli")?;
         let url = vault_url
             .as_deref()

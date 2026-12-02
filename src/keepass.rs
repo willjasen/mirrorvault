@@ -634,16 +634,22 @@ mod tests {
     #[test]
     fn collects_attachment_and_history_for_synthetic_entry() {
         let mut database = keepass::Database::new();
-        database.root_mut().add_entry().edit(|entry| {
+        let mut root = database.root_mut();
+        let mut group = root.add_group();
+        group.name = "Nested".to_string();
+        let mut entry = group.add_entry();
+        entry.edit(|entry| {
             entry.set_unprotected(fields::TITLE, "Synthetic login");
             entry.set_unprotected(fields::USERNAME, "synthetic-user");
             entry.set_unprotected(fields::URL, "https://example.test");
-            entry.set_protected(fields::PASSWORD, "synthetic-password");
+            entry.set_protected(fields::PASSWORD, "previous-password");
             entry.add_attachment(
                 "fixture.txt",
                 keepass::db::Value::unprotected(b"synthetic bytes".to_vec()),
             );
-            entry.history.get_or_insert_default();
+        });
+        entry.edit_tracking(|entry| {
+            entry.set_protected(fields::PASSWORD, "current-password");
         });
 
         let entries = collect_preserved_entries(&database);
@@ -652,6 +658,9 @@ mod tests {
         assert_eq!(entries[0].attachments.len(), 1);
         assert_eq!(entries[0].attachments[0].0, "fixture.txt");
         assert_eq!(entries[0].attachments[0].1, b"synthetic bytes");
+        let history: Value = serde_json::from_slice(entries[0].history.as_ref().unwrap()).unwrap();
+        assert_eq!(history["title"], "Synthetic login");
+        assert_eq!(history["history"][0]["password"], "previous-password");
     }
 
     #[test]
@@ -717,5 +726,19 @@ mod tests {
         });
         assert!(titles.contains(&"Personal Login".to_string()));
         assert!(titles.contains(&"Server Login".to_string()));
+        let root = backup_database.root();
+        let engineering = root
+            .groups()
+            .find(|group| group.name == "Engineering")
+            .unwrap();
+        let servers = engineering
+            .groups()
+            .find(|group| group.name == "Servers")
+            .unwrap();
+        let server = servers.entries().next().unwrap();
+        assert_eq!(server.get_title(), Some("Server Login"));
+        let (name, attachment) = server.attachments_named().next().unwrap();
+        assert_eq!(name, "server.txt");
+        assert_eq!(attachment.get(), b"server attachment");
     }
 }

@@ -1,0 +1,246 @@
+#![cfg(unix)]
+
+use keepass::{Database, DatabaseKey, db::fields};
+use serde_json::{Value, json};
+use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Output};
+
+const PASSWORD: &str = "synthetic-test-password";
+
+fn save_database(path: &Path, database: &mut Database) {
+    database
+        .save(
+            &mut File::create(path).unwrap(),
+            DatabaseKey::new().with_password(PASSWORD),
+        )
+        .unwrap();
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_mirrorvault"))
+        .args(args)
+        .env_remove("BW_SESSION")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn dry_run_reports_nested_data_and_passkeys_without_disclosing_values() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("source.kdbx");
+    let mut database = Database::new();
+    {
+        let mut parent = database.root_mut();
+        let mut group = parent.add_group();
+        group.name = "Synthetic group".into();
+        let mut entry = group.add_entry();
+        entry.set_unprotected(fields::TITLE, "Synthetic title");
+        entry.set_protected(fields::PASSWORD, "synthetic-current-secret");
+        entry.set_protected("KPEX_PASSKEY_PRIVATE_KEY_PEM", "synthetic-private-value");
+        entry.add_attachment(
+            "synthetic-attachment",
+            keepass::db::Value::protected(b"synthetic attachment content".to_vec()),
+        );
+        entry.edit_tracking(|entry| {
+            entry.set_protected(fields::PASSWORD, "synthetic-new-secret");
+        });
+    }
+    save_database(&path, &mut database);
+    let output = run(&[
+        "--db",
+        path.to_str().unwrap(),
+        "--password",
+        PASSWORD,
+        "--config-file",
+        root.path().join("missing.json").to_str().unwrap(),
+        "--vault-url",
+        "http://invalid.example.invalid",
+        "--dry-run",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let summary = &report["databases"][0]["summary"];
+    assert_eq!(summary["count"], 1);
+    assert_eq!(summary["with_passkeys"], 1);
+    assert_eq!(summary["with_attachments"], 1);
+    assert_eq!(summary["with_history"], 1);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    for secret in [
+        "Synthetic title",
+        "synthetic-private-value",
+        "synthetic-new-secret",
+        "synthetic attachment content",
+    ] {
+        assert!(!stdout.contains(secret));
+    }
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+
+    let output = run(&[
+        "--db",
+        path.to_str().unwrap(),
+        "--password",
+        PASSWORD,
+        "--config-file",
+        root.path().join("missing.json").to_str().unwrap(),
+        "--vault-url",
+        "http://invalid.example.invalid",
+        "--bw-cli",
+    ]);
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("No Vaultwarden changes were made"));
+    assert!(!error.contains("synthetic-private-value"));
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn mutation_modes_reject_dry_run_before_reading_input() {
+    for mode in ["--bw-cli", "--bw-attachments"] {
+        let output = run(&[mode, "--dry-run"]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be combined"));
+    }
+}
+
+// These tests use real age and OpenSSL, but a synthetic, local-only Bitwarden CLI.
+#[test]
+#[ignore = "requires age with post-quantum support and openssl"]
+fn reverse_backup_cleans_staging_and_preserves_existing_databases() {
+    let root = tempfile::tempdir().unwrap();
+    let bw = root.path().join("mock-bw");
+    fs::write(
+        &bw,
+        r#"#!/bin/sh
+case "$1 $2" in
+  "status ") printf '%s' "$TEST_STATUS" ;;
+  "--raw export") printf '%s' "$TEST_EXPORT" ;;
+  "list items") printf '%s' "$TEST_ITEMS" ;;
+  "get attachment")
+    if [ "$TEST_FAIL_DOWNLOAD" = 1 ]; then exit 1; fi
+    printf '%s' "$TEST_ATTACHMENT" ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bw, fs::Permissions::from_mode(0o700)).unwrap();
+    let temp = root.path().join("temp");
+    let config = root.path().join("config.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({"global": {
+            "bw_cli": bw,
+            "temp_dir": temp,
+            "key_dir": root.path().join("keys")
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let export = json!({
+        "folders": [{"id":"folder-1","name":"Personal/Email"}],
+        "items": [{"id":"item-1","type":1,"name":"Synthetic login","folderId":"folder-1",
+            "login":{"username":"synthetic-user","password":"synthetic-secret",
+                "uris":[{"uri":"https://example.invalid"}]}}]
+    });
+    let items =
+        json!([{"id":"item-1","attachments":[{"id":"attachment-1","fileName":"fixture.txt"}]}]);
+    let invoke = |destination: &Path, dry_run: bool, fail_download: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mirrorvault"));
+        command
+            .args(["--vaultwarden-to-keepass", "--config-file"])
+            .arg(&config)
+            .arg("--password")
+            .arg(PASSWORD)
+            .arg("--backup-db")
+            .arg(destination)
+            .arg("--output-dir")
+            .arg(root.path().join("output"))
+            .env("BW_SESSION", "synthetic-session")
+            .env(
+                "TEST_STATUS",
+                r#"{"status":"unlocked","serverUrl":"https://localhost"}"#,
+            )
+            .env("TEST_EXPORT", export.to_string())
+            .env("TEST_ITEMS", items.to_string())
+            .env("TEST_ATTACHMENT", "synthetic attachment content")
+            .env("TEST_FAIL_DOWNLOAD", if fail_download { "1" } else { "0" });
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        command.output().unwrap()
+    };
+
+    for populated in [false, true] {
+        let destination = root.path().join(if populated {
+            "populated.kdbx"
+        } else {
+            "empty.kdbx"
+        });
+        let mut original = Database::new();
+        if populated {
+            original
+                .root_mut()
+                .add_entry()
+                .set_unprotected(fields::TITLE, "KeePass-only sentinel");
+        }
+        save_database(&destination, &mut original);
+        let before = fs::read(&destination).unwrap();
+        let error = mirrorvault::keepass::backup_vaultwarden_to_keepass(
+            &export,
+            &destination,
+            PASSWORD,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("already exists"));
+        assert_eq!(fs::read(&destination).unwrap(), before);
+
+        let output = invoke(&destination, true, true);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["databases"][0]["summary"]["attachments"], 1);
+        assert!(!Path::new(result["databases"][0]["planned_backup"].as_str().unwrap()).exists());
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+
+        let output = invoke(&destination, false, true);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("attachment download failed"));
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+        assert_eq!(fs::read(&destination).unwrap(), before);
+
+        let output = invoke(&destination, false, false);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let backup_path = Path::new(result["databases"][0]["planned_backup"].as_str().unwrap());
+        assert_ne!(backup_path, destination);
+        assert_eq!(fs::read(&destination).unwrap(), before);
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+        let backup = mirrorvault::keepass::open_database(backup_path, PASSWORD, None).unwrap();
+        let root_group = backup.root();
+        let personal = root_group.groups().find(|g| g.name == "Personal").unwrap();
+        let email = personal.groups().find(|g| g.name == "Email").unwrap();
+        let entry = email.entries().next().unwrap();
+        assert_eq!(entry.get_title(), Some("Synthetic login"));
+        assert_eq!(entry.get_username(), Some("synthetic-user"));
+        assert_eq!(entry.get_password(), Some("synthetic-secret"));
+        let (name, attachment) = entry.attachments_named().next().unwrap();
+        assert_eq!(name, "fixture.txt");
+        assert_eq!(attachment.get(), b"synthetic attachment content");
+    }
+}

@@ -395,6 +395,29 @@ mod tests {
     }
 
     #[test]
+    fn fifo_handoff_delivers_data_without_escaping_or_leaving_files() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join("staging");
+        let command = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            r#"test "$(basename "$1")" = escaped.txt && test "$(cat "$1")" = "$2""#.to_string(),
+            "sh".to_string(),
+            "{fifo}".to_string(),
+            "synthetic-payload".to_string(),
+        ];
+        run_with_fifo(
+            &command,
+            b"synthetic-payload",
+            &staging,
+            "../../escaped.txt",
+        )
+        .unwrap();
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        assert!(!root.path().join("escaped.txt").exists());
+    }
+
+    #[test]
     fn rejects_insecure_urls() {
         for url in [
             "http://vault.example.test",
