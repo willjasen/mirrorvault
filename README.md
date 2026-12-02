@@ -47,6 +47,28 @@ Python workflow remains necessary until parity is established. The existing
 Python live round-trip test is explicitly opt-in and requires a disposable
 local instance and test-only account; see [scripts/tests/README.md](scripts/tests/README.md).
 
+### Opt-in Rust live round trip
+
+The Rust integration test is ignored by default and requires an isolated, disposable
+Vaultwarden instance, a test-only unlocked Bitwarden CLI session, and local HTTPS.
+Set `VAULTWARDEN_TEST_URL`, `BW_SESSION`, and `BW_CLI` (defaults to `bw`), then run:
+
+```bash
+cargo test --test live_round_trip -- --ignored --nocapture
+```
+
+The test creates only synthetic KeePass entries and attachments, imports through the
+Rust `--bw-cli` and `--bw-attachments` workflows, verifies the live item, and performs
+both empty and populated-database reverse backups. It refuses non-local HTTPS targets
+and never replaces an existing destination database. Remaining limitations: live
+attachment filenames may differ from their KeePass names because the supported CLI
+handoff uses an opaque FIFO name, and passkey entries are intentionally rejected.
+
+Rust runs report `run_started`, `run_completed`, or `run_failed` as JSON Lines on
+stderr. These events contain only the workflow mode, timing, dry-run state, and
+aggregate database count; they do not write run-log files or include credentials,
+entry or attachment names, or entry contents.
+
 a small proof-of-concept project for testing a strongbox/keepass export -> vaultwarden mirror while preserving item history and attachments as much as the target api allows. functionality to mirror from vaultwarden to keepass has also been added.
 
 i was able to successfully import two keepass databases into vaultwarden, retaining attachments and history from keepass.

@@ -1,7 +1,7 @@
 use ::keepass::Database;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use mirrorvault::{config, keepass, security};
+use mirrorvault::{config, keepass, report, security};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -772,7 +772,7 @@ fn reverse_backup(
     })
 }
 
-fn main() -> Result<()> {
+fn run() -> Result<()> {
     let cli = Cli::parse();
     if cli.bw_attachments && cli.dry_run {
         bail!("--bw-attachments cannot be combined with --dry-run.");
@@ -802,6 +802,14 @@ fn main() -> Result<()> {
     let key_dir = config::value(globals, "key_dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("keys"));
+    let report_mode = match mode {
+        Mode::KeepassToVaultwarden if cli.bw_attachments => "keepass_to_vaultwarden_attachments",
+        Mode::KeepassToVaultwarden if cli.bw_cli => "keepass_to_vaultwarden_import",
+        Mode::KeepassToVaultwarden => "keepass_to_vaultwarden",
+        Mode::VaultwardenToKeepass => "vaultwarden_to_keepass",
+    };
+    let database_count = if databases.is_empty() { 1 } else { databases.len() };
+    report::run_started(report_mode, cli.dry_run, database_count);
     if mode == Mode::VaultwardenToKeepass {
         let output_dir = backup_output_dir(&cli, globals);
         let mut entries = databases.clone();
@@ -876,6 +884,7 @@ fn main() -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({"databases": results}))?
         );
+        report::run_completed(report_mode, cli.dry_run, results.len());
         return Ok(());
     }
     if cli.backup_db.is_some() || cli.overwrite_backup {
@@ -914,6 +923,7 @@ fn main() -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({"databases":results}))?
         );
+        report::run_completed(report_mode, cli.dry_run, results.len());
         return Ok(());
     }
 
@@ -936,6 +946,7 @@ fn main() -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({"databases":results}))?
         );
+        report::run_completed(report_mode, cli.dry_run, results.len());
         return Ok(());
     }
 
@@ -958,7 +969,16 @@ fn main() -> Result<()> {
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({"databases":report}))?
     );
+    report::run_completed(report_mode, cli.dry_run, report.len());
     Ok(())
+}
+
+fn main() {
+    if let Err(error) = run() {
+        report::run_failed();
+        eprintln!("Error: {error:#}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
