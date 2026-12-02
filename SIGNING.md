@@ -13,19 +13,23 @@ On the first signing operation, the Rust CLI creates an ECDSA keypair using
 the P-256 curve (`prime256v1`):
 
 ```text
-keys/p256-signing-private.pem
-keys/p256-signing-public.pem
+keys/p256-signing-private.pem.age
+keys/p256-signing-public.pem.age
 ```
 
-The private key is set to `0600`. The keypair remains under the repository so it
+Both key files are age-encrypted under the persistent config recipient, whose
+private identity is in macOS Keychain. Private PEM is decrypted only in memory,
+never handed to OpenSSL through a regular file. The private ciphertext is set
+to `0600`. The keypair remains under the repository so it
 can be reused by later runs on the same device. The entire `keys/` directory,
 along with `*.pem` and `*.sig`, is ignored by git.
 
-The Rust CLI accepts existing OpenSSL-generated EC private keys and public keys,
+The Rust CLI accepts age-encrypted OpenSSL-generated EC private keys and public keys,
 and produces DER-encoded SHA-256 ECDSA signatures compatible with OpenSSL.
 Missing, invalid, or mismatched key files stop the operation; a new keypair is
 created only when both key files are absent during signing. Verification never
-generates keys. The legacy Python workflow still requires OpenSSL.
+generates keys. Plaintext legacy keys are rejected. Rust generates and uses
+P-256 keys in memory without plaintext key-file handoffs.
 
 Do not commit, synchronize, or disclose the private key. Deleting the keypair
 is safe only when no active run needs to verify artifacts signed by it; the next
@@ -41,7 +45,9 @@ artifact.age
 artifact.age.sig
 ```
 
-`artifact.age.sig` signs the exact encrypted file bytes. Plaintext signatures
+The exporter signs the ciphertext generated in memory, not a reopened disk
+file, so a disk substitution cannot be silently signed as the original export.
+`artifact.age.sig` signs those exact encrypted bytes. Plaintext signatures
 are deliberately not created because a public signature over secret material
 would let someone test guesses without possessing the age identity.
 
@@ -53,8 +59,8 @@ the end of processing, so legacy temporary signatures should not be retained.
 
 Before temporary data is used, the application:
 
-1. verifies `artifact.age.sig` against the encrypted artifact
-2. decrypts and authenticates the age artifact in memory with the current run's
+1. captures the ciphertext bytes and verifies `artifact.age.sig` against them
+2. decrypts and authenticates that same captured ciphertext in memory with the current run's
    identity
 3. parses the data, writes it into the encrypted KeePass database, or streams it
    to an external CLI through a named pipe

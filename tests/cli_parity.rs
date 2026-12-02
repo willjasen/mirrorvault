@@ -3,8 +3,10 @@
 use keepass::{Database, DatabaseKey, db::fields};
 use serde_json::{Value, json};
 use std::fs::{self, File};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Stdio;
 use std::process::{Command, Output};
 
 const PASSWORD: &str = "synthetic-test-password";
@@ -19,8 +21,10 @@ fn save_database(path: &Path, database: &mut Database) {
 }
 
 fn run(args: &[&str]) -> Output {
+    let (identity, _) = mirrorvault::security::generate_age_identity().unwrap();
     Command::new(env!("CARGO_BIN_EXE_mirrorvault"))
         .args(args)
+        .env("MIRRORVAULT_CONFIG_IDENTITY", identity)
         .env_remove("BW_SESSION")
         .output()
         .unwrap()
@@ -54,7 +58,7 @@ fn dry_run_reports_nested_data_and_passkeys_without_disclosing_values() {
         "--password",
         PASSWORD,
         "--config-file",
-        root.path().join("missing.json").to_str().unwrap(),
+        root.path().join("missing.json.age").to_str().unwrap(),
         "--vault-url",
         "http://invalid.example.invalid",
         "--dry-run",
@@ -83,7 +87,7 @@ fn dry_run_reports_nested_data_and_passkeys_without_disclosing_values() {
     ] {
         assert!(!stdout.contains(secret));
     }
-    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
 
     let output = run(&[
         "--db",
@@ -91,7 +95,7 @@ fn dry_run_reports_nested_data_and_passkeys_without_disclosing_values() {
         "--password",
         PASSWORD,
         "--config-file",
-        root.path().join("missing.json").to_str().unwrap(),
+        root.path().join("other.json.age").to_str().unwrap(),
         "--vault-url",
         "http://invalid.example.invalid",
         "--bw-cli",
@@ -101,7 +105,7 @@ fn dry_run_reports_nested_data_and_passkeys_without_disclosing_values() {
     assert!(error.contains("\"event\":\"run_failed\""));
     assert!(error.contains("No Vaultwarden changes were made"));
     assert!(!error.contains("synthetic-private-value"));
-    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
 }
 
 #[test]
@@ -111,6 +115,72 @@ fn mutation_modes_reject_dry_run_before_reading_input() {
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be combined"));
     }
+}
+
+#[test]
+fn config_cli_never_persists_plaintext_and_preserves_config_on_invalid_input() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.json.age");
+    let (identity, _) = mirrorvault::security::generate_age_identity().unwrap();
+    let invoke = |data: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mirrorvault"))
+            .arg("--encrypt-config")
+            .arg("--config-file")
+            .arg(&path)
+            .env("MIRRORVAULT_CONFIG_IDENTITY", &identity)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(data).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let secret = b"synthetic-config-cli-secret";
+    assert!(
+        invoke(br#"{"global":{"keepass_password":"synthetic-config-cli-secret"}}"#)
+            .status
+            .success()
+    );
+    let ciphertext = fs::read(&path).unwrap();
+    assert!(ciphertext.starts_with(b"age-encryption.org/v1\n"));
+    assert!(
+        !ciphertext
+            .windows(secret.len())
+            .any(|window| window == secret)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(
+            &mirrorvault::security::decrypt_file(&path, &identity).unwrap()
+        )
+        .unwrap()["global"]["keepass_password"],
+        "synthetic-config-cli-secret"
+    );
+    assert!(!invoke(b"{invalid JSON").status.success());
+    assert_eq!(fs::read(&path).unwrap(), ciphertext);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn web_storage_identity_handoff_is_native_and_creates_no_files() {
+    let root = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_mirrorvault"))
+        .arg("--generate-age-identity")
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let identity = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        mirrorvault::security::age_recipient(&identity)
+            .unwrap()
+            .starts_with("age1pq1")
+    );
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
 }
 
 // These tests use native Rust age encryption and a synthetic local-only Bitwarden CLI.
@@ -135,15 +205,17 @@ esac
     .unwrap();
     fs::set_permissions(&bw, fs::Permissions::from_mode(0o700)).unwrap();
     let temp = root.path().join("temp");
-    let config = root.path().join("config.json");
-    fs::write(
+    let config = root.path().join("config.json.age");
+    let (config_identity, _) = mirrorvault::security::generate_age_identity().unwrap();
+    mirrorvault::config::save_config(
         &config,
-        serde_json::to_vec(&json!({"global": {
+        &serde_json::to_vec(&json!({"global": {
             "bw_cli": bw,
             "temp_dir": temp,
             "key_dir": root.path().join("keys")
         }}))
         .unwrap(),
+        &config_identity,
     )
     .unwrap();
 
@@ -167,6 +239,7 @@ esac
             .arg("--output-dir")
             .arg(root.path().join("output"))
             .env("BW_SESSION", "synthetic-session")
+            .env("MIRRORVAULT_CONFIG_IDENTITY", &config_identity)
             .env(
                 "TEST_STATUS",
                 r#"{"status":"unlocked","serverUrl":"https://localhost"}"#,

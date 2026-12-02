@@ -34,8 +34,18 @@ struct Cli {
     org_name: Option<String>,
     #[arg(long)]
     org_id: Option<String>,
-    #[arg(long, default_value = "config.json")]
+    #[arg(long, default_value = "config.json.age")]
     config_file: PathBuf,
+    #[arg(
+        long,
+        help = "Encrypt config JSON from stdin using the Keychain identity, then exit"
+    )]
+    encrypt_config: bool,
+    #[arg(
+        long,
+        help = "Generate an in-memory age identity on stdout for a pipe handoff; never redirect to disk"
+    )]
+    generate_age_identity: bool,
     #[arg(long)]
     bw_cli: bool,
     #[arg(long)]
@@ -261,11 +271,10 @@ fn import_keepass_xml_with_bw(
     key_dir: &Path,
 ) -> Result<()> {
     with_private_staging_dir(temp_dir, |run_dir| {
-        let (identity, recipient) = security::generate_age_identity()?;
+        let (identity, recipient) = &security::transfer_identities()?.vaultwarden;
         let xml_path = run_dir.join("keepass.xml.age");
-        security::encrypt_bytes(xml.as_bytes(), &xml_path, &recipient)?;
-        security::sign_file(&xml_path, key_dir)?;
-        let decrypted = security::decrypt_verified_file(&xml_path, &identity, key_dir)?;
+        security::write_secure_temp_artifact(xml.as_bytes(), &xml_path, recipient, key_dir)?;
+        let decrypted = security::decrypt_verified_file(&xml_path, identity, key_dir)?;
         let mut command = vec![bw.to_string(), "import".to_string()];
         if let Some(organization_id) = organization_id {
             command.push("--organizationid".to_string());
@@ -330,11 +339,10 @@ fn import_with_bw(
     )?;
     if let Some(passkey_json) = passkey_json {
         with_private_staging_dir(temp_dir, |run_dir| {
-            let (identity, recipient) = security::generate_age_identity()?;
+            let (identity, recipient) = &security::transfer_identities()?.vaultwarden;
             let import_path = run_dir.join("vaultwarden-passkeys.json.age");
-            security::encrypt_bytes(&passkey_json, &import_path, &recipient)?;
-            security::sign_file(&import_path, key_dir)?;
-            let decrypted = security::decrypt_verified_file(&import_path, &identity, key_dir)?;
+            security::write_secure_temp_artifact(&passkey_json, &import_path, recipient, key_dir)?;
+            let decrypted = security::decrypt_verified_file(&import_path, identity, key_dir)?;
             let mut command = vec![bw.to_string(), "import".to_string()];
             if let Some(org_id) = org_id.as_deref() {
                 command.push("--organizationid".to_string());
@@ -532,7 +540,7 @@ fn attach_preserved_data(
         .prefix("keepass-vaultwarden-")
         .tempdir_in(temp_dir)
         .context("could not create attachment staging directory")?;
-    let (identity, recipient) = security::generate_age_identity()?;
+    let (identity, recipient) = &security::transfer_identities()?.vaultwarden;
     let mut uploaded = 0usize;
     let mut skipped = 0usize;
     let mut sequence = 0usize;
@@ -577,9 +585,8 @@ fn attach_preserved_data(
                 .tempdir_in(staging.path())
                 .context("could not create encrypted attachment directory")?;
             let encrypted = attachment_dir.path().join("data.age");
-            security::encrypt_bytes(&bytes, &encrypted, &recipient)?;
-            security::sign_file(&encrypted, key_dir)?;
-            let plaintext = security::decrypt_verified_file(&encrypted, &identity, key_dir)?;
+            security::write_secure_temp_artifact(&bytes, &encrypted, recipient, key_dir)?;
+            let plaintext = security::decrypt_verified_file(&encrypted, identity, key_dir)?;
             let command = vec![
                 bw.to_string(),
                 "--quiet".to_string(),
@@ -736,7 +743,7 @@ fn reverse_backup(
     let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
     with_private_staging_dir(temp_dir, |run_dir| {
         let resolved_org_id = resolve_bw_org_id(organization_name, organization_id, bw)?;
-        let (identity, recipient) = security::generate_age_identity()?;
+        let (identity, recipient) = &security::transfer_identities()?.keepass;
         let export_path = run_dir.join("vaultwarden-export.json.age");
         let mut export_command = vec![
             bw.to_string(),
@@ -755,10 +762,14 @@ fn reverse_backup(
         if !export_output.status.success() {
             bail!("Vaultwarden export failed.");
         }
-        security::encrypt_bytes(&export_output.stdout, &export_path, &recipient)?;
-        security::sign_file(&export_path, key_dir)?;
+        security::write_secure_temp_artifact(
+            &export_output.stdout,
+            &export_path,
+            recipient,
+            key_dir,
+        )?;
         let mut vault_export: serde_json::Value = serde_json::from_slice(
-            &security::decrypt_verified_file(&export_path, &identity, key_dir)?,
+            &security::decrypt_verified_file(&export_path, identity, key_dir)?,
         )?;
 
         let mut list_command = vec![
@@ -840,10 +851,14 @@ fn reverse_backup(
                             .tempdir_in(run_dir)
                             .context("could not create encrypted attachment staging directory")?;
                         let staged = attachment_dir.path().join("data.age");
-                        security::encrypt_bytes(&downloaded.stdout, &staged, &recipient)?;
-                        security::sign_file(&staged, key_dir)?;
+                        security::write_secure_temp_artifact(
+                            &downloaded.stdout,
+                            &staged,
+                            recipient,
+                            key_dir,
+                        )?;
                         let plaintext =
-                            security::decrypt_verified_file(&staged, &identity, key_dir)?;
+                            security::decrypt_verified_file(&staged, identity, key_dir)?;
                         let filename = attachment
                             .get("fileName")
                             .and_then(|v| v.as_str())
@@ -888,6 +903,18 @@ fn reverse_backup(
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    if cli.generate_age_identity {
+        let (identity, _) = security::generate_age_identity()?;
+        println!("{identity}");
+        return Ok(());
+    }
+    if cli.encrypt_config {
+        use std::io::Read;
+        let mut data = Vec::new();
+        std::io::stdin().read_to_end(&mut data)?;
+        let identity = security::config_age_identity(!cli.config_file.try_exists()?)?;
+        return config::save_config(&cli.config_file, &data, &identity);
+    }
     if cli.bw_attachments && cli.dry_run {
         bail!("--bw-attachments cannot be combined with --dry-run.");
     }

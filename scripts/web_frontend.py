@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import hmac
 import json
 import os
 import secrets
 import subprocess
+import tempfile
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -382,6 +384,25 @@ class BitwardenUnlockError(RuntimeError):
     pass
 
 
+class EncryptedStorageError(RuntimeError):
+    pass
+
+
+def generate_storage_identity() -> str:
+    try:
+        result = subprocess.run(
+            [str(CLI_PATH), "--generate-age-identity"], capture_output=True, text=True, check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise EncryptedStorageError("Could not generate the in-memory storage identity using the Rust CLI.") from exc
+    identity = result.stdout
+    result.stdout = ""
+    result.stderr = ""
+    if not any(line.startswith("AGE-SECRET-KEY-PQ-1") for line in identity.splitlines()):
+        raise EncryptedStorageError("The Rust CLI did not return a post-quantum storage identity.")
+    return identity
+
+
 def prepare_child_environment(command_args: list[str], master_password: str) -> dict[str, str]:
     child_env = os.environ.copy()
     if not child_env.get("BW_SESSION"):
@@ -468,16 +489,23 @@ class RunManager:
         serialized_config = ""
         try:
             child_env = prepare_child_environment(command_args, master_password)
-            serialized_config = json.dumps(config)
-            completed = subprocess.run(
-                [str(CLI_PATH), *command_args],
-                cwd=REPOSITORY_ROOT,
-                input=serialized_config,
-                text=True,
-                capture_output=True,
-                check=False,
-                env=child_env,
-            )
+            with ExitStack() as storage:
+                if any(option in command_args for option in ("--bw-cli", "--bw-attachments", "--vaultwarden-to-keepass")):
+                    if not child_env.get("MIRRORVAULT_CONFIG_IDENTITY"):
+                        child_env["MIRRORVAULT_CONFIG_IDENTITY"] = generate_storage_identity()
+                    config["global"]["key_dir"] = storage.enter_context(
+                        tempfile.TemporaryDirectory(prefix="mirrorvault-web-keys-"),
+                    )
+                serialized_config = json.dumps(config)
+                completed = subprocess.run(
+                    [str(CLI_PATH), *command_args],
+                    cwd=REPOSITORY_ROOT,
+                    input=serialized_config,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    env=child_env,
+                )
             if completed.returncode == 0:
                 update = {
                     "status": "completed",
@@ -494,7 +522,7 @@ class RunManager:
                     ),
                     "summary": [],
                 }
-        except BitwardenUnlockError as exc:
+        except (BitwardenUnlockError, EncryptedStorageError) as exc:
             update = {
                 "status": "failed",
                 "message": str(exc),
@@ -512,6 +540,7 @@ class RunManager:
             serialized_config = ""
             if child_env is not None:
                 child_env.pop("BW_SESSION", None)
+                child_env.pop("MIRRORVAULT_CONFIG_IDENTITY", None)
             if completed is not None:
                 completed.stdout = ""
                 completed.stderr = ""

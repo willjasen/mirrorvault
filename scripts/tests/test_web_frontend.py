@@ -152,6 +152,42 @@ class WebFrontendTests(unittest.TestCase):
         )
         self.assertNotIn("private-file-name", json.dumps(manager.status("job")))
 
+    def test_live_runs_use_ephemeral_encrypted_key_storage_and_clean_it_up(self):
+        for returncode in (0, 1):
+            with self.subTest(returncode=returncode):
+                config = {"global": {"mode": "keepass_to_vaultwarden"}, "keepass_databases": []}
+                manager = web_frontend.RunManager()
+                manager._job = {"job_id": "job", "status": "running"}
+                captured = {}
+                def fake_cli(command, **kwargs):
+                    submitted = json.loads(kwargs["input"])
+                    key_dir = Path(submitted["global"]["key_dir"])
+                    self.assertTrue(key_dir.is_dir())
+                    captured["key_dir"] = key_dir
+                    captured["env"] = kwargs["env"].copy()
+                    self.assertNotIn("synthetic-storage-identity", command)
+                    return subprocess.CompletedProcess(command, returncode, '{"databases":[]}', "")
+                with patch.dict(web_frontend.os.environ, {"BW_SESSION": "synthetic-session"}, clear=True), \
+                        patch.object(web_frontend, "generate_storage_identity", return_value="synthetic-storage-identity"), \
+                        patch.object(web_frontend.subprocess, "run", side_effect=fake_cli):
+                    manager._run("job", config, ["--config-file", "-", "--bw-cli"])
+                self.assertEqual(captured["env"]["MIRRORVAULT_CONFIG_IDENTITY"], "synthetic-storage-identity")
+                self.assertFalse(captured["key_dir"].exists())
+                self.assertEqual(manager.status("job")["status"], "completed" if returncode == 0 else "failed")
+                self.assertNotIn("synthetic-storage-identity", json.dumps(manager.status("job")))
+
+    def test_storage_identity_failure_stops_before_cli(self):
+        manager = web_frontend.RunManager()
+        manager._job = {"job_id": "job", "status": "running"}
+        config = {"global": {}, "keepass_databases": []}
+        with patch.dict(web_frontend.os.environ, {"BW_SESSION": "synthetic-session"}, clear=True), \
+                patch.object(web_frontend, "generate_storage_identity", side_effect=web_frontend.EncryptedStorageError("Rust CLI unavailable")), \
+                patch.object(web_frontend.subprocess, "run") as run:
+            manager._run("job", config, ["--config-file", "-", "--bw-cli"])
+        run.assert_not_called()
+        self.assertEqual(manager.status("job")["status"], "failed")
+        self.assertIn("Rust CLI", manager.status("job")["message"])
+
     def test_master_password_unlocks_bw_without_argv_or_persisted_session(self):
         unlock = subprocess.CompletedProcess(
             args=[],

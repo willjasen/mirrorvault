@@ -33,7 +33,10 @@ ec9e6800-30a1-416e-8611-b2c5389a52dc
 
 ## Configuration
 
-Create `config.json` in the repository root. Do not commit it.
+Create `config.json.age` using `mirrorvault --encrypt-config`, supplying the
+following JSON structure on stdin from an in-memory producer. Never save a
+plaintext configuration containing credentials. The app generates its config
+identity in macOS Keychain on first launch; do not commit encrypted config.
 
 ```json
 {
@@ -109,7 +112,7 @@ The Rust CLI now runs this supported import:
 
 ```bash
 scripts/mirror_keepass_to_vaultwarden \
-  --config-file config.json \
+  --config-file config.json.age \
   --db ./nerdhirn.kdbx \
   --bw-cli
 ```
@@ -157,8 +160,8 @@ The final verification found:
 
 ## Security and operational notes
 
-- Keep `config.json`, `.kdbx`, XML exports, JSON exports, and CLI session keys private.
-- Delete raw Vaultwarden JSON exports before the process exits; they contain decrypted Vaultwarden secrets.
+- Keep `config.json.age`, `.kdbx`, encrypted exports, and CLI session keys private.
+- Never create raw Vaultwarden JSON exports on disk; stage exports only as signed age ciphertext and remove each run's staging directory in a `finally` path.
 - Keep the original KDBX backup until the Vaultwarden data has been reviewed.
 - The history JSON files contain historical passwords and must be treated as
   highly sensitive.
@@ -174,7 +177,7 @@ The final verification found:
 
   ```bash
   scripts/mirror_keepass_to_vaultwarden \
-    --config-file config.json \
+    --config-file config.json.age \
     --db ./willjasen.kdbx \
     --bw-cli
   ```

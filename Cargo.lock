@@ -1578,6 +1578,7 @@ dependencies = [
  "p256 0.13.2",
  "rand_core 0.6.4",
  "reqwest",
+ "security-framework",
  "serde",
  "serde_json",
  "tempfile",
