@@ -1,5 +1,7 @@
 # Repository instructions
 
+- Run CodeQL only on pushes to `main`, never on pull requests, schedules, or
+  manual dispatch. This keeps pull request feedback fast.
 - Keep long-running work current with GitHub `main`: check for upstream commits at
   task start, about every 30 minutes during active work, and before final
   validation. Fetch `origin/main`, inspect any commits not in the working
