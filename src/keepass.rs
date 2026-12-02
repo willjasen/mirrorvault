@@ -1,8 +1,77 @@
-use anyhow::{Context, Result};
-use keepass::{Database, DatabaseKey, db::fields};
+use anyhow::{Context, Result, bail};
+use keepass::{
+    Database, DatabaseKey,
+    db::{Value as KeePassValue, fields},
+};
 use serde::Serialize;
-use std::fs::File;
-use std::path::Path;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct PreservedEntry {
+    pub title: String,
+    pub username: String,
+    pub url: String,
+    pub attachments: Vec<(String, Vec<u8>)>,
+    pub history: Option<Vec<u8>>,
+}
+
+pub fn item_match_key(title: &str, username: &str, url: &str) -> String {
+    serde_json::to_string(&vec![title, username, url]).unwrap_or_default()
+}
+
+pub fn collect_preserved_entries(database: &Database) -> Vec<PreservedEntry> {
+    fn visit(group: keepass::db::GroupRef<'_>, entries: &mut Vec<PreservedEntry>) {
+        for entry in group.entries() {
+            let attachments = entry
+                .attachments_named()
+                .map(|(name, attachment)| (name.to_string(), attachment.get().to_vec()))
+                .collect();
+            let history = entry.history.as_ref().and_then(|history| {
+                let versions = history.get_entries();
+                if versions.is_empty() {
+                    return None;
+                }
+                let revisions = versions
+                    .iter()
+                    .map(|old| {
+                        serde_json::json!({
+                            "title": old.get_title(),
+                            "username": old.get_username(),
+                            "url": old.get_url(),
+                            "notes": old.fields.get(fields::NOTES),
+                            "password": old.get_password(),
+                            "last_modified": old.times.last_modification.map(|v| v.to_string()),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Some(
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "title": entry.get_title(),
+                        "history": revisions,
+                    }))
+                    .unwrap_or_default(),
+                )
+            });
+            entries.push(PreservedEntry {
+                title: entry.get_title().unwrap_or("(untitled)").to_string(),
+                username: entry.get_username().unwrap_or("").to_string(),
+                url: entry.get_url().unwrap_or("").to_string(),
+                attachments,
+                history,
+            });
+        }
+        for child in group.groups() {
+            visit(child, entries);
+        }
+    }
+    let mut entries = Vec::new();
+    visit(database.root(), &mut entries);
+    entries
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Summary {
@@ -17,6 +86,25 @@ pub struct Summary {
 pub struct DatabaseSummary {
     pub database: String,
     pub summary: Summary,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VaultwardenSummary {
+    pub folders: usize,
+    pub collections: usize,
+    pub items: usize,
+    pub items_with_attachments: usize,
+    pub attachments: usize,
+    pub counts: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupResult {
+    pub database: String,
+    pub folders: usize,
+    pub collections: usize,
+    pub items: usize,
+    pub counts: BTreeMap<String, usize>,
 }
 
 pub fn open_database(path: &Path, password: &str, key_file: Option<&Path>) -> Result<Database> {
@@ -107,6 +195,401 @@ pub fn summarize_database(
     })
 }
 
+pub fn slugify(value: &str) -> String {
+    let mut slug = String::new();
+    for ch in value.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            slug.push(ch);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        "database".to_string()
+    } else {
+        slug.to_string()
+    }
+}
+
+pub fn timestamp_path(path: &Path, timestamp: &str) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let suffix = path
+        .extension()
+        .map(|value| format!(".{}", value.to_string_lossy()))
+        .unwrap_or_default();
+    path.with_file_name(format!("{stem}-{timestamp}{suffix}"))
+}
+
+pub fn summarize_vaultwarden_export(vault_export: &Value) -> VaultwardenSummary {
+    let items = vault_export
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let folders = vault_export
+        .get("folders")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let collections = vault_export
+        .get("collections")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let mut counts = BTreeMap::new();
+    let mut items_with_attachments = 0;
+    let mut attachments = 0;
+    for item in &items {
+        let type_name = match item.get("type").and_then(Value::as_i64) {
+            Some(1) => "logins",
+            Some(2) => "secure_notes",
+            Some(3) => "cards",
+            Some(4) => "identities",
+            _ => "other",
+        };
+        *counts.entry(type_name.to_string()).or_insert(0) += 1;
+        if let Some(list) = item.get("attachments").and_then(Value::as_array)
+            && !list.is_empty()
+        {
+            items_with_attachments += 1;
+            attachments += list.len();
+        }
+    }
+    VaultwardenSummary {
+        folders,
+        collections,
+        items: items.len(),
+        items_with_attachments,
+        attachments,
+        counts,
+    }
+}
+
+fn item_notes(item: &Value) -> String {
+    let notes = item.get("notes").and_then(Value::as_str).unwrap_or("");
+    let mut extras = Vec::new();
+    if let Some(id) = item.get("id").and_then(Value::as_str) {
+        extras.push(format!("Bitwarden item ID: {id}"));
+    }
+    if let Some(id) = item.get("organizationId").and_then(Value::as_str) {
+        extras.push(format!("Bitwarden organization ID: {id}"));
+    }
+    if let Some(ids) = item.get("collectionIds").and_then(Value::as_array) {
+        let ids: Vec<_> = ids.iter().filter_map(Value::as_str).collect();
+        if !ids.is_empty() {
+            extras.push(format!("Bitwarden collection IDs: {}", ids.join(", ")));
+        }
+    }
+    if let Some(fields) = item.get("fields").and_then(Value::as_array) {
+        let custom: Vec<_> = fields
+            .iter()
+            .filter_map(|field| {
+                let name = field.get("name").and_then(Value::as_str)?;
+                let value = field.get("value").and_then(Value::as_str).unwrap_or("");
+                Some(format!("- {name}: {value}"))
+            })
+            .collect();
+        if !custom.is_empty() {
+            extras.push(format!("Custom fields:\n{}", custom.join("\n")));
+        }
+    }
+    if extras.is_empty() {
+        notes.to_string()
+    } else {
+        let metadata = format!("Vaultwarden metadata:\n{}", extras.join("\n"));
+        if notes.is_empty() {
+            metadata
+        } else {
+            format!("{notes}\n\n{metadata}")
+        }
+    }
+}
+
+fn item_group_path(
+    item: &Value,
+    folders: &BTreeMap<String, String>,
+    collections: &BTreeMap<String, String>,
+) -> String {
+    if let Some(folder_id) = item.get("folderId").and_then(Value::as_str)
+        && let Some(path) = folders.get(folder_id)
+    {
+        return path.clone();
+    }
+    if let Some(ids) = item.get("collectionIds").and_then(Value::as_array) {
+        for id in ids.iter().filter_map(Value::as_str) {
+            if let Some(path) = collections.get(id) {
+                return path.clone();
+            }
+        }
+    }
+    if item.get("organizationId").and_then(Value::as_str).is_some() {
+        "Organizations".to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn ensure_group(database: &mut Database, path: &str) -> keepass::db::GroupId {
+    let normalized = path.trim_matches('/');
+    if normalized.is_empty() {
+        return database.root().id();
+    }
+    let mut parent_id = database.root().id();
+    for name in normalized.split('/') {
+        let existing = database.group(parent_id).and_then(|group| {
+            group
+                .groups()
+                .find(|child| child.name.eq_ignore_ascii_case(name))
+                .map(|child| child.id())
+        });
+        parent_id = if let Some(id) = existing {
+            id
+        } else {
+            let mut parent = database
+                .group_mut(parent_id)
+                .expect("KeePass parent group exists");
+            let mut group = parent.add_group();
+            group.name = name.to_string();
+            group.as_ref().id()
+        };
+    }
+    parent_id
+}
+
+pub fn backup_vaultwarden_to_keepass(
+    vault_export: &Value,
+    db_path: &Path,
+    password: &str,
+    key_file: Option<&Path>,
+    overwrite: bool,
+) -> Result<BackupResult> {
+    backup_vaultwarden_to_keepass_with_attachments(
+        vault_export,
+        db_path,
+        password,
+        key_file,
+        overwrite,
+        &BTreeMap::new(),
+    )
+}
+
+pub fn backup_vaultwarden_to_keepass_with_attachments(
+    vault_export: &Value,
+    db_path: &Path,
+    password: &str,
+    key_file: Option<&Path>,
+    overwrite: bool,
+    attachments: &BTreeMap<String, (String, Vec<u8>)>,
+) -> Result<BackupResult> {
+    if db_path.exists() && !overwrite {
+        bail!(
+            "{} already exists. Pass --overwrite-backup to replace it.",
+            db_path.display()
+        );
+    }
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if db_path.exists() {
+        fs::remove_file(db_path)?;
+    }
+
+    let mut database = Database::new();
+    let mut folders = BTreeMap::new();
+    if let Some(list) = vault_export.get("folders").and_then(Value::as_array) {
+        for folder in list {
+            if let (Some(id), Some(name)) = (
+                folder.get("id").and_then(Value::as_str),
+                folder.get("name").and_then(Value::as_str),
+            ) {
+                folders.insert(id.to_string(), name.to_string());
+            }
+        }
+    }
+    let mut collections = BTreeMap::new();
+    if let Some(list) = vault_export.get("collections").and_then(Value::as_array) {
+        for collection in list {
+            if let (Some(id), Some(name)) = (
+                collection.get("id").and_then(Value::as_str),
+                collection.get("name").and_then(Value::as_str),
+            ) {
+                collections.insert(id.to_string(), name.to_string());
+            }
+        }
+    }
+
+    let mut counts = BTreeMap::new();
+    for name in [
+        "logins",
+        "secure_notes",
+        "cards",
+        "identities",
+        "attachments",
+        "skipped",
+    ] {
+        counts.insert(name.to_string(), 0);
+    }
+    let items = vault_export
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for item in &items {
+        let group_id = ensure_group(
+            &mut database,
+            &item_group_path(item, &folders, &collections),
+        );
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("(untitled)");
+        let item_type = item.get("type").and_then(Value::as_i64).unwrap_or(0);
+        let mut entry_added = false;
+        let mut group = database.group_mut(group_id).expect("KeePass group exists");
+        let mut entry = group.add_entry();
+        match item_type {
+            1 => {
+                let login = item.get("login").cloned().unwrap_or(Value::Null);
+                let username = login.get("username").and_then(Value::as_str).unwrap_or("");
+                let password = login.get("password").and_then(Value::as_str).unwrap_or("");
+                let url = login
+                    .get("uris")
+                    .and_then(Value::as_array)
+                    .and_then(|uris| {
+                        uris.iter()
+                            .find_map(|uri| uri.get("uri").and_then(Value::as_str))
+                    })
+                    .unwrap_or("");
+                entry.edit(|entry| {
+                    entry.set_unprotected(fields::TITLE, name);
+                    entry.set_protected(fields::USERNAME, username);
+                    entry.set_protected(fields::PASSWORD, password);
+                    entry.set_unprotected(fields::URL, url);
+                    entry.set_unprotected(fields::NOTES, item_notes(item));
+                });
+                if let Some(totp) = login.get("totp").and_then(Value::as_str) {
+                    entry.edit(|entry| entry.set_unprotected("Bitwarden TOTP", totp));
+                }
+                *counts.get_mut("logins").unwrap() += 1;
+                entry_added = true;
+            }
+            2 => {
+                entry.edit(|entry| {
+                    entry.set_unprotected(fields::TITLE, name);
+                    entry.set_unprotected(fields::NOTES, item_notes(item));
+                });
+                *counts.get_mut("secure_notes").unwrap() += 1;
+                entry_added = true;
+            }
+            3 => {
+                let card = item.get("card").cloned().unwrap_or(Value::Null);
+                let holder = card
+                    .get("cardholderName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let number = card.get("number").and_then(Value::as_str).unwrap_or("");
+                let exp_month = card.get("expMonth").and_then(Value::as_str).unwrap_or("");
+                let exp_year = card.get("expYear").and_then(Value::as_str).unwrap_or("");
+                let brand = card.get("brand").and_then(Value::as_str).unwrap_or("");
+                let code = card.get("code").and_then(Value::as_str).unwrap_or("");
+                let notes = format!(
+                    "{}\nCardholder: {}\nBrand: {}\nNumber: {}\nExpiration: {}/{}\nCode: {}",
+                    item_notes(item),
+                    holder,
+                    brand,
+                    number,
+                    exp_month,
+                    exp_year,
+                    code
+                );
+                entry.edit(|entry| {
+                    entry.set_unprotected(fields::TITLE, name);
+                    entry.set_protected(fields::USERNAME, holder);
+                    entry.set_protected(fields::PASSWORD, number);
+                    entry.set_unprotected(fields::NOTES, notes);
+                });
+                *counts.get_mut("cards").unwrap() += 1;
+                entry_added = true;
+            }
+            4 => {
+                let identity = item.get("identity").cloned().unwrap_or(Value::Null);
+                let username = identity
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .or_else(|| identity.get("email").and_then(Value::as_str))
+                    .unwrap_or("");
+                let mut identity_lines = Vec::new();
+                if let Some(object) = identity.as_object() {
+                    for (key, value) in object {
+                        if let Some(text) = value.as_str().filter(|text| !text.is_empty()) {
+                            identity_lines.push(format!("{key}: {text}"));
+                        }
+                    }
+                }
+                let notes = if identity_lines.is_empty() {
+                    item_notes(item)
+                } else {
+                    format!("{}\n{}", item_notes(item), identity_lines.join("\n"))
+                };
+                entry.edit(|entry| {
+                    entry.set_unprotected(fields::TITLE, name);
+                    entry.set_unprotected(fields::USERNAME, username);
+                    entry.set_unprotected(fields::NOTES, notes);
+                });
+                *counts.get_mut("identities").unwrap() += 1;
+                entry_added = true;
+            }
+            _ => *counts.get_mut("skipped").unwrap() += 1,
+        }
+        if entry_added && let Some(list) = item.get("attachments").and_then(Value::as_array) {
+            for attachment in list {
+                let id = attachment
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .or_else(|| attachment.get("fileName").and_then(Value::as_str))
+                    .unwrap_or("attachment");
+                let filename = attachment
+                    .get("fileName")
+                    .and_then(Value::as_str)
+                    .or_else(|| attachment.get("name").and_then(Value::as_str))
+                    .unwrap_or(id);
+                if let Some((name, data)) = attachments.get(id) {
+                    entry.add_attachment(
+                        if name.is_empty() { filename } else { name },
+                        KeePassValue::protected(data.clone()),
+                    );
+                    *counts.get_mut("attachments").unwrap() += 1;
+                }
+            }
+        }
+    }
+
+    let mut key = DatabaseKey::new();
+    if !password.is_empty() {
+        key = key.with_password(password);
+    }
+    if let Some(key_file) = key_file {
+        let mut file = File::open(key_file)
+            .with_context(|| format!("could not open key file {}", key_file.display()))?;
+        key = key.with_keyfile(&mut file)?;
+    }
+    let mut file =
+        File::create(db_path).with_context(|| format!("could not create {}", db_path.display()))?;
+    database
+        .save(&mut file, key)
+        .map_err(|error| anyhow::anyhow!("could not save KDBX: {error}"))?;
+    file.flush()?;
+
+    Ok(BackupResult {
+        database: db_path.to_string_lossy().to_string(),
+        folders: folders.len(),
+        collections: collections.len(),
+        items: items.len(),
+        counts,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +617,105 @@ mod tests {
             entry.set_unprotected(fields::USERNAME, "synthetic-user");
         });
         assert_eq!(count_passkeys(&database), 0);
+    }
+
+    #[test]
+    fn exact_match_key_uses_title_username_and_url() {
+        assert_eq!(
+            item_match_key("Login", "person", "https://example.test"),
+            r#"["Login","person","https://example.test"]"#
+        );
+        assert_ne!(
+            item_match_key("Login", "person", ""),
+            item_match_key("Login", "person", "https://example.test")
+        );
+    }
+
+    #[test]
+    fn collects_attachment_and_history_for_synthetic_entry() {
+        let mut database = keepass::Database::new();
+        database.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Synthetic login");
+            entry.set_unprotected(fields::USERNAME, "synthetic-user");
+            entry.set_unprotected(fields::URL, "https://example.test");
+            entry.set_protected(fields::PASSWORD, "synthetic-password");
+            entry.add_attachment(
+                "fixture.txt",
+                keepass::db::Value::unprotected(b"synthetic bytes".to_vec()),
+            );
+            entry.history.get_or_insert_default();
+        });
+
+        let entries = collect_preserved_entries(&database);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "Synthetic login");
+        assert_eq!(entries[0].attachments.len(), 1);
+        assert_eq!(entries[0].attachments[0].0, "fixture.txt");
+        assert_eq!(entries[0].attachments[0].1, b"synthetic bytes");
+    }
+
+    #[test]
+    fn slug_and_timestamp_match_backup_naming() {
+        assert_eq!(slugify("Will Example <Team>"), "will-example-team");
+        let path = timestamp_path(Path::new("/tmp/test.kdbx"), "20990101-010101");
+        assert_eq!(path, PathBuf::from("/tmp/test-20990101-010101.kdbx"));
+    }
+
+    #[test]
+    fn reverse_backup_maps_groups_and_preserves_source_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.kdbx");
+        let source_password = "source-password";
+        let mut source_database = Database::new();
+        source_database.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Keepass-only sentinel");
+        });
+        let key = DatabaseKey::new().with_password(source_password);
+        let mut source_file = File::create(&source).unwrap();
+        source_database.save(&mut source_file, key).unwrap();
+        let source_bytes = fs::read(&source).unwrap();
+
+        let export: Value = serde_json::json!({
+            "folders": [{"id":"folder-1","name":"Personal/Email"}],
+            "collections": [{"id":"collection-1","name":"Engineering/Servers"}],
+            "items":[
+                {"type":1,"name":"Personal Login","folderId":"folder-1","login":{"username":"me","password":"secret","uris":[{"uri":"https://example.invalid"}],"totp":"synthetic-totp"}},
+                {"type":1,"name":"Server Login","organizationId":"org-1","collectionIds":["collection-1"],"attachments":[{"id":"attachment-1","fileName":"server.txt"}],"login":{"username":"root","password":"secret"}},
+                {"type":3,"name":"Synthetic Card","card":{"cardholderName":"Test","number":"1234","expMonth":"01","expYear":"2099","brand":"Visa","code":"123"}},
+                {"type":4,"name":"Synthetic Identity","identity":{"username":"test","email":"test@example.invalid"}},
+                {"type":2,"name":"Synthetic Note","notes":"synthetic notes"}
+            ]
+        });
+        let backup = dir.path().join("backup.kdbx");
+        let mut attachment_data = BTreeMap::new();
+        attachment_data.insert(
+            "attachment-1".to_string(),
+            ("server.txt".to_string(), b"server attachment".to_vec()),
+        );
+        let result = backup_vaultwarden_to_keepass_with_attachments(
+            &export,
+            &backup,
+            "backup-password",
+            None,
+            false,
+            &attachment_data,
+        )
+        .unwrap();
+        assert_eq!(result.counts["logins"], 2);
+        assert_eq!(result.counts["cards"], 1);
+        assert_eq!(result.counts["identities"], 1);
+        assert_eq!(result.counts["secure_notes"], 1);
+        assert_eq!(result.counts["attachments"], 1);
+        assert_eq!(fs::read(&source).unwrap(), source_bytes);
+
+        let backup_database = open_database(&backup, "backup-password", None).unwrap();
+        let mut titles = Vec::new();
+        walk_entries(backup_database.root(), &mut |entry| {
+            if let Some(title) = entry.get(fields::TITLE) {
+                titles.push(title.to_string());
+            }
+        });
+        assert!(titles.contains(&"Personal Login".to_string()));
+        assert!(titles.contains(&"Server Login".to_string()));
     }
 }
