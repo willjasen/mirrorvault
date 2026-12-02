@@ -4,9 +4,20 @@ import { createCipheriv, createHmac, pbkdf2Sync, randomBytes } from "node:crypto
 import { writeFileSync, mkdirSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import { createInterface } from "node:readline";
 import selfsigned from "/usr/local/lib/node_modules/selfsigned/index.js";
 
 const url = "https://localhost:8443";
+const testProgress = new Map([
+  ["fixtures", "Preparing synthetic KeePass fixtures."],
+  ["supported-passkey", "Importing and checking a supported passkey."],
+  ["unsupported-passkey", "Checking unsupported passkey rejection and destination preservation."],
+  ["import", "Importing KeePass entries into Vaultwarden."],
+  ["attachment-refusal", "Checking attachment-upload refusal and destination preservation."],
+  ["attachment-recovery", "Uploading and checking a synthetic attachment."],
+  ["reverse-empty", "Checking reverse backup with an empty destination."],
+  ["reverse-populated", "Checking reverse backup with a populated destination."],
+]);
 let proxy;
 let activeChild;
 
@@ -16,9 +27,27 @@ async function command(program, args, env = process.env, test = false) {
     activeChild = child;
     const stdout = [];
     const timeout = setTimeout(() => child.kill("SIGKILL"), test ? 600000 : 120000);
-    child.stdout.on("data", (data) => stdout.push(data));
-    // Do not emit CLI diagnostics that might include account/session material.
-    child.stderr.resume();
+    if (test) {
+      createInterface({ input: child.stdout }).on("line", (line) => {
+        for (const [phase, message] of testProgress) {
+          if (line.endsWith(`ROUNDTRIP_PROGRESS:${phase}`)) {
+            console.log(message);
+            break;
+          }
+        }
+      });
+    } else {
+      child.stdout.on("data", (data) => stdout.push(data));
+    }
+    // Only the test's source location is safe to show from panic diagnostics.
+    if (test) {
+      createInterface({ input: child.stderr }).on("line", (line) => {
+        const location = line.match(/^thread '.*' panicked at tests\/live_round_trip\.rs:(\d+):(\d+):/);
+        if (location) console.error(`Rust test failed at tests/live_round_trip.rs:${location[1]}:${location[2]}`);
+      });
+    } else {
+      child.stderr.resume();
+    }
     child.on("error", (error) => {
       clearTimeout(timeout);
       reject(error);
@@ -28,7 +57,6 @@ async function command(program, args, env = process.env, test = false) {
       activeChild = undefined;
       const output = Buffer.concat(stdout).toString();
       if (code !== 0) {
-        if (test) console.error(output.replaceAll(env.BW_SESSION, "[redacted]"));
         reject(new Error(`${program} failed (exit ${code})`));
       } else resolve(output);
     });
@@ -123,15 +151,19 @@ async function register(certificate, email, password) {
 
 async function main() {
   mkdirSync("/work/bw", { mode: 0o700 });
+  console.log("Waiting for disposable Vaultwarden.");
   await waitForVaultwarden();
+  console.log("Configuring local TLS.");
   const certificate = await setupTLS();
   const email = `roundtrip-${randomBytes(8).toString("hex")}@example.invalid`;
   const password = randomBytes(32).toString("base64url");
+  console.log("Registering disposable account.");
   await register(certificate, email, password);
   const env = {
     ...process.env, BW_PASSWORD: password,
     NODE_EXTRA_CA_CERTS: "/usr/local/share/ca-certificates/roundtrip.crt",
   };
+  console.log("Configuring and authenticating Bitwarden CLI.");
   await command("bw", ["config", "server", url], env);
   const session = (await command("bw", [
     "login", email, "--passwordenv", "BW_PASSWORD", "--raw",
@@ -143,7 +175,7 @@ async function main() {
     MIRRORVAULT_TEST_BINARY: "/usr/local/bin/mirrorvault",
   };
   delete testEnv.BW_PASSWORD;
-  await command("live-round-trip", ["--ignored", "--exact",
+  await command("live-round-trip", ["--ignored", "--exact", "--nocapture",
     "rust_live_round_trip_import_and_preserve_destinations"], testEnv, true);
   console.log("PASS: KeePass import, attachment-upload refusal, reverse attachment recovery/backups, unchanged destinations, and passkey checks.");
 }
