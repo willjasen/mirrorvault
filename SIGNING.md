@@ -9,8 +9,8 @@ remote chain of custody, or replace age encryption.
 
 ## Device signing key
 
-On the first run, OpenSSL creates an ECDSA keypair using the P-256 curve
-(`prime256v1`):
+On the first signing operation, the Rust CLI creates an ECDSA keypair using
+the P-256 curve (`prime256v1`):
 
 ```text
 keys/p256-signing-private.pem
@@ -20,6 +20,12 @@ keys/p256-signing-public.pem
 The private key is set to `0600`. The keypair remains under the repository so it
 can be reused by later runs on the same device. The entire `keys/` directory,
 along with `*.pem` and `*.sig`, is ignored by git.
+
+The Rust CLI accepts existing OpenSSL-generated EC private keys and public keys,
+and produces DER-encoded SHA-256 ECDSA signatures compatible with OpenSSL.
+Missing, invalid, or mismatched key files stop the operation; a new keypair is
+created only when both key files are absent during signing. Verification never
+generates keys. The legacy Python workflow still requires OpenSSL.
 
 Do not commit, synchronize, or disclose the private key. Deleting the keypair
 is safe only when no active run needs to verify artifacts signed by it; the next
@@ -53,7 +59,7 @@ Before temporary data is used, the application:
 3. parses the data, writes it into the encrypted KeePass database, or streams it
    to an external CLI through a named pipe
 
-A failed OpenSSL verification stops the operation. Age's authenticated
+A failed signature verification stops the operation. Age's authenticated
 encryption detects modification when the artifact is decrypted.
 
 ## Security boundary
