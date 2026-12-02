@@ -111,13 +111,8 @@ pub fn command_exists(name: &str) -> bool {
 }
 
 pub fn safe_handoff_name(name: &str) -> String {
-    let normalized = name.replace('\\', "/");
-    let basename = normalized.rsplit('/').next().unwrap_or("");
-    let sanitized = basename.replace('\0', "");
-    match sanitized.as_str() {
-        "" | "." | ".." => "handoff".to_string(),
-        _ => sanitized,
-    }
+    let _ = name;
+    "handoff".to_string()
 }
 
 pub fn run_with_fifo(
@@ -390,17 +385,14 @@ mod tests {
 
     #[test]
     fn handoff_name_blocks_path_traversal() {
-        assert_eq!(safe_handoff_name("../../escaped.txt"), "escaped.txt");
+        assert_eq!(safe_handoff_name("../../escaped.txt"), "handoff");
         assert_eq!(safe_handoff_name("../"), "handoff");
     }
 
     #[test]
     fn handoff_name_preserves_spaces_and_unicode() {
-        assert_eq!(
-            safe_handoff_name("Archive Notes 2026.txt"),
-            "Archive Notes 2026.txt"
-        );
-        assert_eq!(safe_handoff_name("Résumé_日本語.pdf"), "Résumé_日本語.pdf");
+        assert_eq!(safe_handoff_name("Archive Notes 2026.txt"), "handoff");
+        assert_eq!(safe_handoff_name("Résumé_日本語.pdf"), "handoff");
     }
 
     #[test]
@@ -410,7 +402,7 @@ mod tests {
         let command = vec![
             "sh".to_string(),
             "-c".to_string(),
-            r#"test "$(basename "$1")" = escaped.txt && test "$(cat "$1")" = "$2""#.to_string(),
+            r#"test "$(basename "$1")" = handoff && test "$(cat "$1")" = "$2""#.to_string(),
             "sh".to_string(),
             "{fifo}".to_string(),
             "synthetic-payload".to_string(),

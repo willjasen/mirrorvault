@@ -408,6 +408,14 @@ fn attachment_name_exists(name: &str, existing_names: &std::collections::HashSet
     existing_names.contains(name)
 }
 
+fn ensure_attachment_filename_supported() -> Result<()> {
+    bail!(
+        "Vaultwarden attachment upload cannot preserve the original KeePass filename: \
+         the available Bitwarden CLI upload mechanism derives the filename from the FIFO path. \
+         Refusing the upload to avoid a misleading name."
+    )
+}
+
 fn attach_preserved_data(
     source: &SourceDatabase,
     url: &str,
@@ -523,6 +531,7 @@ fn attach_preserved_data(
                 skipped += 1;
                 continue;
             }
+            ensure_attachment_filename_supported()?;
             let attachment_dir = tempfile::Builder::new()
                 .prefix(".entry-")
                 .tempdir_in(staging.path())
@@ -1075,6 +1084,13 @@ mod tests {
         assert!(!attachment_name_exists("new.bin", &uploaded));
         uploaded.insert("new.bin".to_string());
         assert!(attachment_name_exists("new.bin", &uploaded));
+    }
+
+    #[test]
+    fn attachment_upload_without_filename_support_fails_explicitly() {
+        let error = ensure_attachment_filename_supported().unwrap_err();
+        assert!(error.to_string().contains("cannot preserve"));
+        assert!(error.to_string().contains("FIFO"));
     }
 
     #[test]

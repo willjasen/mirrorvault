@@ -40,9 +40,10 @@ using a mock Bitwarden CLI and real `age` (with `age-keygen -pq`) and OpenSSL.
 These exercise encrypted staging, cleanup, attachment recovery, group mapping,
 and preservation of empty and populated existing KDBX files.
 
-These mock tests are not a live bidirectional round trip. Attachment uploads use the
-original KeePass filename as the FIFO basename, including spaces and Unicode,
-so the Bitwarden CLI can preserve and duplicate-check the name. The Python
+These mock tests are not a live bidirectional round trip. Attachment FIFO
+basenames are opaque and never contain KeePass filenames. The Bitwarden CLI
+cannot separately set an attachment filename, so KeePass-to-Vaultwarden attachment
+uploads fail explicitly rather than upload with a misleading name. The Python
 workflow remains necessary until parity is established. The existing
 Python live round-trip test is explicitly opt-in and requires a disposable
 local instance and test-only account; see [scripts/tests/README.md](scripts/tests/README.md).
