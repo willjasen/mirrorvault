@@ -43,4 +43,3 @@ networks:
     ipam:
       config:
         - subnet: "${MIRRORVAULT_SUBNET:-10.251.43.0/24}"
-
