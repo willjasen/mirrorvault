@@ -209,6 +209,12 @@ to the Rust CLI over stdin and are not saved as browser settings or a config
 file. The interface does not persist run logs. Existing encrypted temporary
 staging and cleanup remain in effect. Live imports and backups require explicit
 confirmation, and the same CLI safety checks still apply.
+The Vaultwarden URL field checks HTTPS connectivity from the browser. If the
+browser check fails or is blocked by the server's cross-origin policy, the
+interface tries a trusted HTTPS connection from Mirrorvault and labels the
+result accordingly. In Docker, its network and certificate trust may differ
+from the browser's. A checkmark does not verify Vaultwarden functionality or
+authentication, and plain HTTP remains disallowed.
 Running the interface locally requires the Rust toolchain; Compose builds the
 Rust CLI into its image.
 The Technical details tab describes the architecture, workflows, security

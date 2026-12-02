@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 import hmac
+import http.client
 import json
 import os
 import secrets
@@ -16,6 +17,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 
 MAX_REQUEST_BYTES = 64 * 1024
@@ -59,6 +61,13 @@ PAGE = """<!doctype html>
     input, select, button { box-sizing: border-box; font: inherit; padding: .55rem; }
     input[type=checkbox] { width: auto; }
     .notice { border-left: 4px solid #d29922; padding: .6rem 1rem; }
+    .url-status { display: block; min-height: 1.2em; }
+    .url-status[data-state="connected"] { color: #1a7f37; }
+    .url-status[data-state="error"] { color: #cf222e; }
+    @media (prefers-color-scheme: dark) {
+      .url-status[data-state="connected"] { color: #3fb950; }
+      .url-status[data-state="error"] { color: #ff7b72; }
+    }
     #result { white-space: pre-wrap; overflow-wrap: anywhere; }
     button { justify-self: start; }
     [role=tablist] { display: flex; gap: .25rem; border-bottom: 1px solid; margin: 1rem 0; }
@@ -99,8 +108,20 @@ PAGE = """<!doctype html>
       <input name="keepass_key_file" autocomplete="off" spellcheck="false">
     </label>
     <label>Vaultwarden HTTPS URL
-      <input name="vaultwarden_url" type="url" autocomplete="url" spellcheck="false" placeholder="https://vault.example.com">
+      <input
+        name="vaultwarden_url"
+        id="vaultwarden-url"
+        type="url"
+        autocomplete="url"
+        spellcheck="false"
+        placeholder="https://vault.example.com">
     </label>
+    <output
+      id="vaultwarden-url-status"
+      class="url-status"
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"></output>
     <label>Organization name (optional)
       <input name="vaultwarden_organization_name" autocomplete="off">
     </label>
@@ -158,7 +179,12 @@ PAGE = """<!doctype html>
     const mode = document.querySelector("#mode");
     const operation = document.querySelector("#operation");
     const result = document.querySelector("#result");
+    const vaultwardenUrl = document.querySelector("#vaultwarden-url");
+    const vaultwardenUrlStatus = document.querySelector("#vaultwarden-url-status");
     let activeJob = null;
+    let urlCheckTimer = null;
+    let urlCheckController = null;
+    let urlCheckId = 0;
     const options = {
       keepass_to_vaultwarden: [
         ["dry_run", "Dry run / inspect database"],
@@ -186,6 +212,95 @@ PAGE = """<!doctype html>
     }
     mode.addEventListener("change", updateMode);
     updateMode();
+    function setVaultwardenUrlStatus(state, message) {
+      vaultwardenUrlStatus.dataset.state = state;
+      vaultwardenUrlStatus.textContent = message;
+    }
+    function checkVaultwardenUrl() {
+      const checkId = ++urlCheckId;
+      clearTimeout(urlCheckTimer);
+      if (urlCheckController) urlCheckController.abort();
+      urlCheckController = null;
+
+      const value = vaultwardenUrl.value.trim();
+      if (!value) {
+        vaultwardenUrlStatus.removeAttribute("data-state");
+        vaultwardenUrlStatus.textContent = "";
+        return;
+      }
+
+      let parsed;
+      try {
+        parsed = new URL(value);
+      } catch {
+        setVaultwardenUrlStatus("error", "Enter a valid HTTPS URL.");
+        return;
+      }
+      if (parsed.protocol !== "https:" || !parsed.hostname) {
+        setVaultwardenUrlStatus("error", "Use an HTTPS URL.");
+        return;
+      }
+
+      setVaultwardenUrlStatus("checking", "Checking HTTPS connection…");
+      urlCheckTimer = setTimeout(async () => {
+        const controller = new AbortController();
+        urlCheckController = controller;
+        let timeout = setTimeout(() => controller.abort(), 8000);
+        try {
+          await fetch(`${parsed.origin}/`, {
+            method: "GET",
+            mode: "no-cors",
+            credentials: "omit",
+            cache: "no-store",
+            redirect: "error",
+            signal: controller.signal
+          });
+          if (checkId === urlCheckId) {
+            setVaultwardenUrlStatus("connected", "✓ HTTPS connection available.");
+          }
+        } catch {
+          if (checkId !== urlCheckId) return;
+          clearTimeout(timeout);
+          const fallback = new AbortController();
+          urlCheckController = fallback;
+          timeout = setTimeout(() => fallback.abort(), 8000);
+          try {
+            const response = await fetch("/api/check-vaultwarden", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Request-Token": requestToken },
+              body: JSON.stringify({ origin: parsed.origin }),
+              signal: fallback.signal
+            });
+            if (response.status === 502) {
+              if (checkId === urlCheckId) {
+                setVaultwardenUrlStatus(
+                  "error",
+                  "Browser check was blocked or unavailable, and Mirrorvault could not connect over HTTPS."
+                );
+              }
+              return;
+            }
+            if (!response.ok) throw new Error("Connection check failed.");
+            if (checkId === urlCheckId) {
+              setVaultwardenUrlStatus(
+                "connected",
+                "✓ HTTPS reachable from Mirrorvault; browser check was blocked or unavailable."
+              );
+            }
+          } catch {
+            if (checkId !== urlCheckId) return;
+            setVaultwardenUrlStatus(
+              "error",
+              "Could not run the Mirrorvault connection check. Make sure the interface is running and reload this page."
+            );
+          }
+        } finally {
+          clearTimeout(timeout);
+          if (checkId === urlCheckId) urlCheckController = null;
+        }
+      }, 400);
+    }
+    vaultwardenUrl.addEventListener("input", checkVaultwardenUrl);
     form.addEventListener("submit", async event => {
       event.preventDefault();
       if (activeJob) return;
@@ -245,6 +360,34 @@ PAGE = """<!doctype html>
 </body>
 </html>
 """
+
+
+def check_vaultwarden_origin(origin: Any) -> None:
+    if not isinstance(origin, str) or origin != origin.strip():
+        raise ValueError("Provide a valid HTTPS origin.")
+    try:
+        parsed = urlsplit(origin)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Provide a valid HTTPS origin.") from exc
+    if (
+        parsed.scheme != "https"
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or port == 0
+    ):
+        raise ValueError("Provide a valid HTTPS origin.")
+    connection = http.client.HTTPSConnection(hostname, port=port, timeout=5)
+    try:
+        connection.request("GET", "/")
+        connection.getresponse()
+    finally:
+        connection.close()
 
 
 def build_request(payload: Any) -> tuple[dict[str, Any], list[str], str]:
@@ -615,7 +758,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         headers = {
             "Content-Security-Policy": (
                 f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
-                "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+                    "connect-src 'self' https:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
             ),
             "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
         }
@@ -629,6 +772,19 @@ class FrontendHandler(BaseHTTPRequestHandler):
             payload = self._read_json()
         except ValueError as exc:
             self._send_json(400, {"error": str(exc)})
+            return
+
+        if self.path == "/api/check-vaultwarden":
+            origin = payload.get("origin") if isinstance(payload, dict) else None
+            try:
+                check_vaultwarden_origin(origin)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except (OSError, http.client.HTTPException):
+                self._send_json(502, {"error": "Could not connect to the HTTPS origin."})
+                return
+            self._send_json(200, {"connected": True})
             return
 
         if self.path == "/api/run":
