@@ -56,6 +56,14 @@ are the only host requirements):
 scripts/test_docker_roundtrip
 ```
 
+**Verified outcome:** The live Docker round trip passed on 2026-12-01 using
+Vaultwarden 1.35.0, Bitwarden CLI 2025.12.0, age 1.3.1, KeePassXC 2.7.4, and
+Rust 1.100.1 with the pinned locked dependency set. It verified synthetic
+KeePass import, password and URL fields, attachment upload/download, reverse
+backups for both empty and populated destinations, byte-for-byte preservation
+of existing destination databases, and fail-closed passkey rejection. It does
+not verify usable passkey transfer or WebAuthn sign-in.
+
 This builds the Rust CLI/test runner, starts a disposable Vaultwarden instance,
 creates a random test-only account, and configures trusted local HTTPS automatically.
 It checks KeePass-to-Vaultwarden import, passwords, URLs, attachment names/content,
