@@ -587,14 +587,20 @@ def require_unlocked_bitwarden_cli(cli: str = "bw", master_password: str | None 
 
 
 def safe_handoff_name(name: str) -> str:
-    basename = Path(str(name).replace("\\", "/")).name
-    if basename in ("", ".", ".."):
-        return "attachment"
-    return basename.replace("\x00", "") or "attachment"
+    del name
+    return "handoff"
 
 
 def attachment_name_exists(name: str, existing_names: Set[str]) -> bool:
     return name in existing_names
+
+
+def ensure_attachment_filename_supported() -> None:
+    raise RuntimeError(
+        "Vaultwarden attachment upload cannot preserve the original KeePass filename: "
+        "the available Bitwarden CLI upload mechanism derives the filename from the FIFO path. "
+        "Refusing the upload to avoid a misleading name."
+    )
 
 
 def run_command_with_fifo_input(
@@ -1484,6 +1490,7 @@ def attach_preserved_data(
                 if attachment_name_exists(str(name), existing_names):
                     skipped += 1
                     continue
+                ensure_attachment_filename_supported()
                 run_command_with_fifo_input(
                     [
                         cli,
