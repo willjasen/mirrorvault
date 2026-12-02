@@ -1,8 +1,12 @@
 **
+!Dockerfile
 !Cargo.toml
 !Cargo.lock
 !src/
 !src/**
+!scripts/
+!scripts/web_frontend.py
+!scripts/docker-entrypoint.sh
 !tests/
 !tests/live_round_trip.rs
 !tests/docker/

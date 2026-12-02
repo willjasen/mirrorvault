@@ -21,6 +21,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import uuid
@@ -54,17 +55,23 @@ def now_iso() -> str:
 
 
 class RunLogger:
-    def __init__(self, log_dir: Path, timestamp: str) -> None:
-        log_dir.mkdir(parents=True, exist_ok=True)
+    def __init__(self, log_dir: Path, timestamp: str, enabled: bool = True) -> None:
+        self.enabled = enabled
         self.path = log_dir / f"run-{timestamp}.jsonl"
+        if self.enabled:
+            log_dir.mkdir(parents=True, exist_ok=True)
 
     def write(self, event: str, **data: Any) -> None:
+        if not self.enabled:
+            return
         record = {"time": now_iso(), "event": event, **data}
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, default=str) + "\n")
 
 
 def load_config_file(path: str | None = None) -> Dict[str, Any]:
+    if path == "-":
+        return json.load(sys.stdin)
     config_path = Path(path or DEFAULT_CONFIG_PATH)
     if not config_path.exists():
         return {}
@@ -459,6 +466,7 @@ def import_with_bitwarden_cli(
     key_dir: Path,
     cli: str = "bw",
     key_file: str | None = None,
+    master_password: str | None = None,
 ) -> None:
     """Use Bitwarden's supported encrypted KeePass import path."""
     # Detect unsupported passkeys before checking or invoking the CLI, so even
@@ -470,6 +478,7 @@ def import_with_bitwarden_cli(
             "unlock it interactively, then rerun with --bw-cli."
         )
     configure_bitwarden_server(vaultwarden_url, cli=cli)
+    require_unlocked_bitwarden_cli(cli=cli, master_password=master_password)
 
     timestamp = export_timestamp()
     run_temp_dir = temp_dir / f"keepass-import-{slugify(db_path.stem)}-{timestamp}"
@@ -501,20 +510,6 @@ def import_with_bitwarden_cli(
             age_identity=age_material["identity"],
             signing_keys=signing_keys,
         )
-        if os.getenv("BW_SESSION"):
-            subprocess.run([cli, "sync"], check=True, env=os.environ.copy())
-        else:
-            status = subprocess.run(
-                [cli, "status"],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            if '"status":"unlocked"' not in status.stdout:
-                raise SystemExit(
-                    "Bitwarden CLI is locked. Run `export BW_SESSION=\"$(bw unlock --raw)\"` "
-                    "in the same shell before importing."
-                )
         import_command = [cli, "import"]
         if organization_id:
             import_command.extend(["--organizationid", organization_id])
@@ -1529,6 +1524,11 @@ def main() -> None:
     parser.add_argument("--org-id", default=None, help="Vaultwarden organization ID for target imports")
     parser.add_argument("--config-file", default=DEFAULT_CONFIG_PATH, help="Optional JSON config file path")
     parser.add_argument(
+        "--no-log",
+        action="store_true",
+        help="Do not write a run log (for in-memory integrations)",
+    )
+    parser.add_argument(
         "--bw-cli",
         action="store_true",
         help="Use Bitwarden's encrypted keepass2xml import into the organization",
@@ -1567,7 +1567,7 @@ def main() -> None:
     log_dir = Path(config_value(globals_, "log_dir", default=DEFAULT_LOG_DIR))
     temp_dir = Path(config_value(globals_, "temp_dir", default=DEFAULT_TEMP_DIR))
     key_dir = Path(config_value(globals_, "key_dir", default=DEFAULT_KEY_DIR))
-    logger = RunLogger(log_dir, export_timestamp())
+    logger = RunLogger(log_dir, export_timestamp(), enabled=not args.no_log)
     if args.vault_url is None:
         args.vault_url = config_value(globals_, "vaultwarden_url")
     if args.api_key is None:
@@ -1667,6 +1667,7 @@ def main() -> None:
                 key_file=optional_path_value(
                     args.key_file or database_value(database, globals_, "keepass_key_file")
                 ),
+                master_password=vaultwarden_master_password,
             )
             results.append({"database": database_paths[0].stem, "imported": True, "organization_id": org_id})
             logger.write("database_completed", direction=direction, result=results[-1])

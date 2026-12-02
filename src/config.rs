@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -32,10 +33,26 @@ pub fn load_config(path: &Path) -> Result<Config> {
 
     let data =
         fs::read(path).with_context(|| format!("could not read config {}", path.display()))?;
-    let document: Value = serde_json::from_slice(&data)
-        .with_context(|| format!("could not parse config {}", path.display()))?;
+    parse_config(&data, &path.display().to_string())
+}
+
+pub fn load_config_from_stdin() -> Result<Config> {
+    load_config_from_reader(std::io::stdin().lock())
+}
+
+fn load_config_from_reader<R: Read>(mut reader: R) -> Result<Config> {
+    let mut data = Vec::new();
+    reader
+        .read_to_end(&mut data)
+        .context("could not read config from stdin")?;
+    parse_config(&data, "stdin")
+}
+
+fn parse_config(data: &[u8], source: &str) -> Result<Config> {
+    let document: Value =
+        serde_json::from_slice(data).with_context(|| format!("could not parse config {source}"))?;
     let mut config: Config = serde_json::from_value(document.clone())
-        .with_context(|| format!("could not parse config {}", path.display()))?;
+        .with_context(|| format!("could not parse config {source}"))?;
     if let Some(object) = document.as_object() {
         if object.get("global").is_none() {
             config.global = object.clone().into_iter().collect();
@@ -169,6 +186,18 @@ mod tests {
             std::os::unix::fs::symlink(&target, &link).unwrap();
             assert!(load_config(&link).is_err());
         }
+    }
+
+    #[test]
+    fn config_can_be_read_from_stdin_without_a_file() {
+        let config = load_config_from_reader(std::io::Cursor::new(
+            br#"{"global":{"mode":"keepass_to_vaultwarden"},"keepass_databases":[]}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            value(&config.global, "mode").as_deref(),
+            Some("keepass_to_vaultwarden")
+        );
     }
 
     #[test]

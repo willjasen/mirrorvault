@@ -5,6 +5,7 @@ config.json
 *.json
 !sample.config.json
 exports/
+data/
 logs/
 temp/
 keys/
