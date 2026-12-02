@@ -1,5 +1,10 @@
 # Strongbox/KeePass to Vaultwarden migration runbook
 
+> Historical migration record. The original Python implementation has been
+> removed. Use the Rust CLI instructions in the repository README for current
+> operations; the historical attachment-upload procedure below is not supported
+> by the Rust CLI.
+
 This document records the migration of the `nerdhirn.kdbx` KeePass database into
 the Vaultwarden organization named `nerdhirn`.
 
@@ -19,11 +24,10 @@ The target organization ID was:
 ec9e6800-30a1-416e-8611-b2c5389a52dc
 ```
 
-## Repository tooling
+## Repository tooling at migration time
 
-- `scripts/mirror_keepass_to_vaultwarden.py` — exporter, dry-run validator, encrypted import wrapper, and attachment/history synchronizer
+- Python prototype — exporter, dry-run validator, encrypted import wrapper, and attachment/history synchronizer
 - `docs/strongbox-migration-plan.md` — original migration design
-- `requirements.txt` — Python dependencies
 - `sample.config.json` — configuration template
 - `.gitignore` — excludes credentials, exports, virtual environments, and KDBX files
 
@@ -66,24 +70,9 @@ Every configured database in a single command uses `global.mode` as the selected
 
 ## Initial validation
 
-Set up the Python environment:
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-```
-
-Run a dry-run:
-
-```bash
-.venv/bin/python scripts/mirror_keepass_to_vaultwarden.py \
-  --config-file config.json.age \
-  --db ./nerdhirn.kdbx \
-  --dry-run
-```
-
-The dry-run reads the KDBX and reports item, history, OTP, attachment, and
-group counts. It does not write to Vaultwarden.
+Current dry-run and import instructions are maintained in the repository
+[README](../README.md). The Rust CLI reports item, history, OTP, attachment,
+and passkey counts without writing to Vaultwarden.
 
 ## Encrypted item import
 
@@ -119,16 +108,16 @@ Confirm the organization is visible:
 bw list organizations --raw
 ```
 
-Run the encrypted import:
+The Rust CLI now runs this supported import:
 
 ```bash
-.venv/bin/python scripts/mirror_keepass_to_vaultwarden.py \
+scripts/mirror_keepass_to_vaultwarden \
   --config-file config.json.age \
   --db ./nerdhirn.kdbx \
   --bw-cli
 ```
 
-The script performs this transformation:
+The CLI performs this transformation:
 
 ```text
 KDBX -> KeePass XML -> bw import keepass2xml -> Vaultwarden organization
@@ -141,27 +130,15 @@ permission-restricted named pipes, whose contents are never stored on disk.
 ## Attachments and history preservation
 
 The standard KeePass XML importer imported current item fields but did not
-preserve KeePass revisions or binary attachments. The second pass handles both:
+preserve KeePass revisions or binary attachments. The historical Python
+prototype included a second pass for both, but its attachment upload was
+ultimately disabled because the Bitwarden CLI derives uploaded filenames from
+the FIFO path. The current Rust implementation fails closed instead of uploading
+with a misleading filename. Reverse Vaultwarden-to-KeePass attachment recovery
+is supported; forward attachment/history upload remains outstanding.
 
-```bash
-BITWARDENCLI_APPDATA_DIR=/tmp/nerdhirn-bw-cli \
-.venv/bin/python scripts/mirror_keepass_to_vaultwarden.py \
-  --config-file config.json.age \
-  --db ./nerdhirn.kdbx \
-  --bw-attachments
-```
-
-For each source entry, the script matches the imported item by title,
-username, and URL, then:
-
-- uploads every original KeePass attachment using `bw create attachment`
-- serializes all KeePass history revisions into a JSON archive
-- uploads that archive as an attachment named `keepass-history-<uuid>.json`
-- skips attachments already present, making the pass idempotent
-
-Vaultwarden does not render these KeePass revisions in its native History panel.
-The history archives are the preservation layer. A separate Secure Note with
-the original `.kdbx` file can also be kept as the authoritative source archive.
+Vaultwarden does not render KeePass revisions in its native History panel.
+Retain the original `.kdbx` as the authoritative source archive.
 
 ## Verification
 
@@ -188,7 +165,7 @@ The final verification found:
 - Keep the original KDBX backup until the Vaultwarden data has been reviewed.
 - The history JSON files contain historical passwords and must be treated as
   highly sensitive.
-- The script refuses the old plaintext direct-API import path.
+- Rust refuses the old plaintext direct-API import path.
 - For additional KeePass databases, perform one organization import per
   database and use a distinct `vaultwarden_organization_id`.
 
@@ -199,12 +176,11 @@ The final verification found:
   the CLI command omits `--organizationid`:
 
   ```bash
-  .venv/bin/python scripts/mirror_keepass_to_vaultwarden.py \
+  scripts/mirror_keepass_to_vaultwarden \
     --config-file config.json.age \
     --db ./willjasen.kdbx \
     --bw-cli
   ```
 
-  The personal `willjasen.kdbx` import produced 1,598 items. Attachments and
-  history archives can be synchronized afterward with `--bw-attachments`; that
-  operation is idempotent and can be safely rerun if interrupted.
+  The personal `willjasen.kdbx` import produced 1,598 items. Forward attachment
+  and history synchronization is not currently supported.

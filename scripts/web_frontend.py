@@ -391,15 +391,15 @@ class EncryptedStorageError(RuntimeError):
 def generate_storage_identity() -> str:
     try:
         result = subprocess.run(
-            ["age-keygen", "-pq"], capture_output=True, text=True, check=True,
+            [str(CLI_PATH), "--generate-age-identity"], capture_output=True, text=True, check=True,
         )
     except (OSError, subprocess.CalledProcessError) as exc:
-        raise EncryptedStorageError("Could not generate the in-memory storage identity; age-keygen with post-quantum support is required.") from exc
+        raise EncryptedStorageError("Could not generate the in-memory storage identity using the Rust CLI.") from exc
     identity = result.stdout
     result.stdout = ""
     result.stderr = ""
     if not any(line.startswith("AGE-SECRET-KEY-PQ-1") for line in identity.splitlines()):
-        raise EncryptedStorageError("age-keygen did not return a post-quantum storage identity.")
+        raise EncryptedStorageError("The Rust CLI did not return a post-quantum storage identity.")
     return identity
 
 

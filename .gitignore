@@ -1,4 +1,3 @@
-.venv/
 .env
 .env.*
 config.json
@@ -14,9 +13,9 @@ keys/
 *.pem
 *identity*.txt
 *identity*
-__pycache__/
-*.pyc
 .DS_Store
 *.kdbx
 *.kdb
 target/
+__pycache__/
+*.pyc

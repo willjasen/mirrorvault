@@ -6,15 +6,11 @@ in plaintext while converting between KeePass and Vaultwarden.
 ## What is encrypted
 
 Sensitive temporary payloads written under `temp/` are stored as `.age`
-artifacts. This includes:
+artifacts. Current Rust workflows stage:
 
 - Vaultwarden JSON exports
 - downloaded Vaultwarden attachments
-- encrypted attachment filename manifests
-- KeePass validation JSON
 - KeePass XML used for Bitwarden CLI imports
-- KeePass attachments staged for upload
-- generated KeePass history archives
 
 Temporary filenames are opaque where the original name may itself be sensitive.
 Attachment names are retained inside encrypted metadata or passed to the target
@@ -24,7 +20,7 @@ through a sanitized handoff name.
 
 At the beginning of a run, the Rust application generates two post-quantum
 age identities in memory with the `age` crate (`age::pq`, compatible with
-`age-keygen -pq`; the legacy Python script still shells out to it). Classical
+`age-keygen -pq`). Classical
 recipients are rejected rather than silently downgraded. The identities are
 distinct, one for KeePass and one for
 Vaultwarden. KeePass exports, attachment uploads, and history archives are
@@ -35,7 +31,7 @@ decrypt that direction's artifacts; the sending identity cannot.
 Both private identities:
 
 - are held only in process memory
-- are used natively in Rust; Python supplies them through anonymous stdin or FIFO streams
+- are used natively in Rust
 - are never written to `age-identity.txt` or another identity file
 - are discarded when the process exits
 - are intentionally not recoverable after the run
@@ -45,10 +41,14 @@ are not backups and are not intended to be decrypted after the run completes.
 
 ## External CLI handoffs
 
-The Bitwarden CLI requires a path for KeePass XML imports and attachment
-uploads. After an artifact's ciphertext signature is verified, the application
-decrypts and authenticates it in memory and streams it to the CLI through a
-named pipe.
+The Bitwarden CLI requires a path for KeePass XML imports. After an artifact's
+ciphertext signature is verified, the application decrypts and authenticates it
+in memory and streams it to the CLI through a named pipe. Forward KeePass
+attachment/history uploads are not currently supported; the CLI fails closed
+rather than expose a sensitive attachment name in a FIFO path.
+
+Vaultwarden export and attachment-download output is captured in memory and
+encrypted before it is staged.
 
 Each pipe is created inside a random `0700` directory with `0600` permissions.
 A named pipe has a filesystem name but stores no payload content on disk. The
@@ -56,15 +56,15 @@ pipe name is reduced to a safe basename so an attachment name cannot traverse
 outside the staging directory. The pipe and its containing directory are
 removed after the command finishes.
 
-## Persistent config, signing keys, and logs
+## Persistent config and signing keys
 
 The app generates a separate config age identity on first launch and stores
 it in macOS Keychain under service `org.mirrorvault.age`, account `config`.
-It is reused across launches by both CLIs and never saved as a plaintext key
+It is reused across CLI launches and never saved as a plaintext key
 file. Keychain refusal or an unavailable existing identity stops the operation.
 An encrypted config is never silently replaced with an empty config.
 
-`config.json.age`, both P-256 signing-key files, and Python JSON-lines logs
+`config.json.age` and both P-256 signing-key files
 are encrypted to this persistent recipient. Config JSON is parsed only in
 memory. Create or replace config from JSON on stdin:
 
@@ -91,9 +91,8 @@ and does not change persistent CLI config storage.
 
 Writes encrypt into an opaque owner-only ciphertext staging file, sync it, then
 atomically replace the destination. Invalid config and failed encryption do
-not replace the previous committed file. Python logs retain their records in
-memory and persist encrypted snapshots, not plaintext JSON-lines append files.
-Rust emits operational events to stderr and does not persist log files.
+not replace the previous committed file. Rust emits operational events to
+stderr and does not persist log files.
 
 ## Explicit boundaries
 
@@ -124,14 +123,14 @@ untrusted certificates are rejected.
 The requested URL is also bound to Bitwarden CLI operations. After attempting
 to configure the CLI, the application reads `bw status` and compares its
 `serverUrl` with `vaultwarden_url`, allowing only insignificant normalization
-such as a trailing slash or the default HTTPS port. Imports, exports, attachment
-downloads, and attachment uploads stop if the URL is missing, cannot be
-verified, or points to a different server. This prevents an existing CLI login
-from silently sending secrets to, or reading secrets from, a stale server.
+such as a trailing slash or the default HTTPS port. Imports, exports, and
+attachment downloads stop if the URL is missing, cannot be verified, or points
+to a different server. This prevents an existing CLI login from silently
+sending secrets to, or reading secrets from, a stale server.
 
-Attachment synchronization is a live mutation. `--bw-attachments --dry-run` is
-rejected before configuration, KeePass access, or upload. Normal dry runs may
-create encrypted validation artifacts, but do not write to Vaultwarden.
+`--bw-attachments` is a live mutation mode. `--bw-attachments --dry-run` is
+rejected before configuration or KeePass access. Reverse-backup dry runs may
+create encrypted temporary export artifacts, but do not write to Vaultwarden.
 
 ## Cleanup
 

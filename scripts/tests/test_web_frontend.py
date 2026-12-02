@@ -181,12 +181,12 @@ class WebFrontendTests(unittest.TestCase):
         manager._job = {"job_id": "job", "status": "running"}
         config = {"global": {}, "keepass_databases": []}
         with patch.dict(web_frontend.os.environ, {"BW_SESSION": "synthetic-session"}, clear=True), \
-                patch.object(web_frontend, "generate_storage_identity", side_effect=web_frontend.EncryptedStorageError("age-keygen unavailable")), \
+                patch.object(web_frontend, "generate_storage_identity", side_effect=web_frontend.EncryptedStorageError("Rust CLI unavailable")), \
                 patch.object(web_frontend.subprocess, "run") as run:
             manager._run("job", config, ["--config-file", "-", "--bw-cli"])
         run.assert_not_called()
         self.assertEqual(manager.status("job")["status"], "failed")
-        self.assertIn("age-keygen", manager.status("job")["message"])
+        self.assertIn("Rust CLI", manager.status("job")["message"])
 
     def test_master_password_unlocks_bw_without_argv_or_persisted_session(self):
         unlock = subprocess.CompletedProcess(

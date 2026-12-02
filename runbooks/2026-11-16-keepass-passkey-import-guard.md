@@ -1,5 +1,10 @@
 # KeePassXC passkey import guard
 
+> Historical record from the Python implementation. That implementation and
+> its tests have been removed; the Rust CLI later added a verified P-256
+> passkey import route. Current behavior and limitations are documented in
+> [README](../README.md) and [passkey-transfer.md](../docs/passkey-transfer.md).
+
 ## Objective and initial state
 
 Prevent KeePassXC passkey attributes from being silently imported as ordinary
@@ -43,22 +48,19 @@ authenticate.
 
 ## Verification
 
-All verification ran inside Docker. Python sources were compiled in the test
-runner container, with the repository mounted read-only. The offline tests ran
-from `/tmp` in that container so their generated logs and fixtures were not
-written into the checkout:
+All verification at the time ran inside Docker. The offline tests ran from
+`/tmp` in the container so generated logs and fixtures were not written into
+the checkout. Those Python test scripts have since been replaced by the Rust
+test suite:
 
 ```sh
-for test_script in scripts/test_age_temp_encryption.py \
-  scripts/test_security_controls.py scripts/test_vaultwarden_export_cleanup.py \
-  scripts/test_vaultwarden_keepass_groups.py scripts/tests/test_passkey_detection.py \
-  scripts/tests/test_vaultwarden_to_keepass_preserves_existing.py; do
-  PYTHONPATH=/workspace/scripts python3 "/workspace/$test_script"
-done
+cargo test --locked
+scripts/test_docker_roundtrip
 ```
 
-All six offline test scripts passed in the container. Fixtures use synthetic
-values and temporary directories. The real sync test also passed in Docker:
+The Rust offline suite and disposable Docker integration test cover the
+corresponding supported behavior. Fixtures use synthetic values and temporary
+directories. The real sync test also passed in Docker:
 KeePass-to-Vaultwarden imported and verified the item through Bitwarden CLI;
 Vaultwarden-to-KeePass created a distinct timestamped backup from both an empty
 destination and a populated destination while preserving each original KDBX
@@ -76,9 +78,7 @@ complete, but a containerized web-vault enrollment subsequently succeeded.
 
 ## Remaining work
 
-Support for a usable KeePassXC-to-Vaultwarden passkey conversion remains open.
-It requires a verified import route and format mapping compatible with the
-target Vaultwarden release. The import now stops safely when passkeys are
-present; ordinary-login sync in both directions is verified against the
-disposable container. The temporary test container, image, certificate volume,
-and test CLI state are task-owned and will be removed after final verification.
+At the time of this run, support for KeePassXC-to-Vaultwarden passkey conversion
+remained open. Later Rust work added a P-256 import mapping verified against the
+disposable Vaultwarden integration environment. It does not establish that the
+transferred passkey can authenticate to a real relying party.

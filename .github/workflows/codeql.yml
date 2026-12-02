@@ -25,8 +25,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - language: python
-            build-mode: none
           - language: rust
             # The Rust extractor supports only the buildless mode.
             build-mode: none

@@ -28,8 +28,8 @@ The Rust CLI accepts age-encrypted OpenSSL-generated EC private keys and public 
 and produces DER-encoded SHA-256 ECDSA signatures compatible with OpenSSL.
 Missing, invalid, or mismatched key files stop the operation; a new keypair is
 created only when both key files are absent during signing. Verification never
-generates keys. Plaintext legacy keys are rejected. Python uses in-memory
-P-256 cryptography and interoperable DER signatures rather than OpenSSL key files.
+generates keys. Plaintext legacy keys are rejected. Rust generates and uses
+P-256 keys in memory without plaintext key-file handoffs.
 
 Do not commit, synchronize, or disclose the private key. Deleting the keypair
 is safe only when no active run needs to verify artifacts signed by it; the next

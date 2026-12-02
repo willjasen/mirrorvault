@@ -161,9 +161,30 @@ fn config_cli_never_persists_plaintext_and_preserves_config_on_invalid_input() {
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
 }
 
-// These tests use real age, but a synthetic, local-only Bitwarden CLI.
 #[test]
-#[ignore = "requires age with post-quantum support"]
+fn web_storage_identity_handoff_is_native_and_creates_no_files() {
+    let root = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_mirrorvault"))
+        .arg("--generate-age-identity")
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let identity = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        mirrorvault::security::age_recipient(&identity)
+            .unwrap()
+            .starts_with("age1pq1")
+    );
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+// These tests use native Rust age encryption and a synthetic local-only Bitwarden CLI.
+#[test]
 fn reverse_backup_cleans_staging_and_preserves_existing_databases() {
     let root = tempfile::tempdir().unwrap();
     let bw = root.path().join("mock-bw");

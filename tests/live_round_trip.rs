@@ -72,6 +72,24 @@ fn bw_json(bw: &str, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+fn upload_synthetic_attachment(bw: &str, item_id: &str, staging_dir: &Path) {
+    let command = [
+        bw,
+        "--quiet",
+        "create",
+        "attachment",
+        "--file",
+        "{fifo}",
+        "--itemid",
+        item_id,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect::<Vec<_>>();
+    mirrorvault::security::run_with_fifo(&command, ATTACHMENT, staging_dir, "synthetic-attachment")
+        .unwrap();
+}
+
 fn fixture_private_key_pem() -> String {
     let der = URL_SAFE_NO_PAD.decode(FIXTURE_KEY_VALUE).unwrap();
     let encoded = STANDARD.encode(der);
@@ -86,7 +104,7 @@ fn fixture_private_key_pem() -> String {
 
 #[test]
 #[ignore = "requires a disposable local HTTPS Vaultwarden instance and unlocked Bitwarden CLI"]
-fn rust_live_round_trip_import_attachment_and_preserve_destinations() {
+fn rust_live_round_trip_import_and_preserve_destinations() {
     let url = std::env::var("VAULTWARDEN_TEST_URL").unwrap_or_default();
     require(&url);
     let bw = std::env::var("BW_CLI").unwrap_or_else(|_| "bw".to_string());
@@ -258,6 +276,7 @@ fn rust_live_round_trip_import_attachment_and_preserve_destinations() {
         String::from_utf8_lossy(&output.stderr)
     );
 
+    let before_attachment_attempt = bw_json(&bw, &["list", "items", "--raw"]);
     let output = run(
         &[
             "--bw-attachments",
@@ -272,11 +291,16 @@ fn rust_live_round_trip_import_attachment_and_preserve_destinations() {
         ],
         &bw,
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("cannot preserve the original KeePass filename"));
+    assert!(!error.contains("opaque-synthetic-attachment"));
+    assert!(!error.contains(std::str::from_utf8(ATTACHMENT).unwrap()));
+    assert_eq!(
+        bw_json(&bw, &["list", "items", "--raw"]),
+        before_attachment_attempt
     );
+    assert!(!temp.exists() || fs::read_dir(&temp).unwrap().next().is_none());
 
     let items = bw_json(&bw, &["list", "items", "--raw"]);
     let items = items.as_array().unwrap();
@@ -300,16 +324,28 @@ fn rust_live_round_trip_import_attachment_and_preserve_destinations() {
             .and_then(Value::as_str),
         Some("https://example.invalid")
     );
-    let attachments = matched[0]["attachments"].as_array().unwrap();
+    let item_id = matched[0]["id"].as_str().unwrap();
+    upload_synthetic_attachment(&bw, item_id, root.path());
+    let items = bw_json(&bw, &["list", "items", "--raw"]);
+    let matched = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| {
+            item.get("name").and_then(Value::as_str) == Some(TITLE)
+                && item.pointer("/login/username").and_then(Value::as_str) == Some(USERNAME)
+        })
+        .unwrap();
+    let attachments = matched["attachments"].as_array().unwrap();
     assert_eq!(attachments.len(), 1);
-    assert_eq!(attachments[0]["fileName"], "opaque-synthetic-attachment");
+    assert_eq!(attachments[0]["fileName"], "handoff");
     let downloaded = Command::new(&bw)
         .args([
             "get",
             "attachment",
             attachments[0]["id"].as_str().unwrap(),
             "--itemid",
-            matched[0]["id"].as_str().unwrap(),
+            matched["id"].as_str().unwrap(),
             "--raw",
         ])
         .output()
@@ -371,7 +407,7 @@ fn rust_live_round_trip_import_attachment_and_preserve_destinations() {
         assert_eq!(entries[0].get_url(), Some("https://example.invalid"));
         let restored_attachments: Vec<_> = entries[0].attachments_named().collect();
         assert_eq!(restored_attachments.len(), 1);
-        assert_eq!(restored_attachments[0].0, "opaque-synthetic-attachment");
+        assert_eq!(restored_attachments[0].0, "handoff");
         assert_eq!(restored_attachments[0].1.get(), ATTACHMENT);
         let passkeys: Vec<_> = root_group
             .entries()
