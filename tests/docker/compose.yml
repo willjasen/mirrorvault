@@ -11,7 +11,7 @@ services:
     tmpfs:
       - /data:mode=0700
     logging:
-      driver: none
+      driver: local
 
   test:
     image: mirrorvault-roundtrip-test:local

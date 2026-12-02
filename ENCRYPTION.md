@@ -83,6 +83,12 @@ secret provider. No key is generated into a regular file as a fallback.
 **Follow-up:** provide portable OS-backed secure identity storage; Keychain
 is currently the only automatically managed store.
 
+The optional web interface passes config through stdin without creating a
+config file. For live workflows it supplies a per-run age identity in the
+child environment and uses an encrypted signing-key directory removed at the
+end of the run, including failures. This allows container runs without Keychain
+and does not change persistent CLI config storage.
+
 Writes encrypt into an opaque owner-only ciphertext staging file, sync it, then
 atomically replace the destination. Invalid config and failed encryption do
 not replace the previous committed file. Python logs retain their records in

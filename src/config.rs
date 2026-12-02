@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -60,6 +61,18 @@ pub fn save_config(path: &Path, data: &[u8], identity: &str) -> Result<()> {
         Err(error) => return Err(error).context("could not inspect config destination"),
     }
     security::encrypt_bytes(data, path, &security::age_recipient(identity)?)
+}
+
+pub fn load_config_from_stdin() -> Result<Config> {
+    load_config_from_reader(std::io::stdin().lock())
+}
+
+fn load_config_from_reader<R: Read>(mut reader: R) -> Result<Config> {
+    let mut data = Vec::new();
+    reader
+        .read_to_end(&mut data)
+        .context("could not read config from stdin")?;
+    parse_config(&data)
 }
 
 fn parse_config(data: &[u8]) -> Result<Config> {
@@ -205,6 +218,18 @@ mod tests {
             assert!(load_config_with_identity(&link, &identity).is_err());
             assert!(save_config(&link, b"{}", &identity).is_err());
         }
+    }
+
+    #[test]
+    fn config_can_be_read_from_stdin_without_a_file() {
+        let config = load_config_from_reader(std::io::Cursor::new(
+            br#"{"global":{"mode":"keepass_to_vaultwarden"},"keepass_databases":[]}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            value(&config.global, "mode").as_deref(),
+            Some("keepass_to_vaultwarden")
+        );
     }
 
     #[test]

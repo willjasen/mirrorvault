@@ -137,6 +137,12 @@ def main() -> None:
 
 
 def test_config_and_logs(root: Path, material: dict[str, str]) -> None:
+    disabled_dir = root / "disabled-logs"
+    with patch.object(mirror, "config_age_identity", side_effect=AssertionError("disabled logger accessed identity storage")):
+        disabled = mirror.RunLogger(disabled_dir, "unused", enabled=False)
+        disabled.write("event", password="synthetic-config-secret")
+    if disabled_dir.exists():
+        raise AssertionError("disabled logger created files")
     config = root / "config.json.age"
     original = {"global": {"keepass_password": "synthetic-config-secret"}}
     mirror.save_config_file(config, mirror.json.dumps(original).encode(), material["identity"])
