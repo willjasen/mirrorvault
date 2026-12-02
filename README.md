@@ -36,7 +36,7 @@ script remains available as a legacy compatibility workflow.
 Run `cargo test` for synthetic CLI dry runs, passkey rejection, FIFO handoffs,
 server-status checks, and KeePass attachment/history extraction. Run
 `cargo test --test cli_parity -- --ignored` as well for reverse-backup tests
-using a mock Bitwarden CLI and real `age` (with `age-keygen -pq`) and OpenSSL.
+using a mock Bitwarden CLI and real `age` (with `age-keygen -pq`).
 These exercise encrypted staging, cleanup, attachment recovery, group mapping,
 and preservation of empty and populated existing KDBX files.
 
@@ -148,7 +148,8 @@ install -m 600 sample.config.json config.json
 ```
 
 Also install the command-line tools listed in `requirements.txt`: `age` with
-`age-keygen -pq` support, `openssl`, `bw`, and `keepassxc-cli`.
+`age-keygen -pq` support, `bw`, and `keepassxc-cli`. The legacy Python
+workflow also requires `openssl`; the Rust CLI does not.
 
 Then fill in your `config.json` values or pass CLI flags directly. Shared
 Vaultwarden settings live under `global`; each entry in `keepass_databases`
