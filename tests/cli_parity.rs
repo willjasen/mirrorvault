@@ -20,8 +20,21 @@ fn save_database(path: &Path, database: &mut Database) {
         .unwrap();
 }
 
-fn run(args: &[&str]) -> Output {
+fn run(args: &[&str], password: &str) -> Output {
     let (identity, _) = mirrorvault::security::generate_age_identity().unwrap();
+    if let Some(config_file) = args
+        .windows(2)
+        .find(|pair| pair[0] == "--config-file")
+        .map(|pair| Path::new(pair[1]))
+    {
+        let config = json!({"global": {"keepass_password": password}});
+        mirrorvault::config::save_config(
+            config_file,
+            &serde_json::to_vec(&config).unwrap(),
+            &identity,
+        )
+        .unwrap();
+    }
     Command::new(env!("CARGO_BIN_EXE_mirrorvault"))
         .args(args)
         .env("MIRRORVAULT_CONFIG_IDENTITY", identity)
@@ -52,17 +65,18 @@ fn dry_run_reports_nested_data_and_passkeys_without_disclosing_values() {
         });
     }
     save_database(&path, &mut database);
-    let output = run(&[
-        "--db",
-        path.to_str().unwrap(),
-        "--password",
+    let output = run(
+        &[
+            "--db",
+            path.to_str().unwrap(),
+            "--config-file",
+            root.path().join("missing.json.age").to_str().unwrap(),
+            "--vault-url",
+            "http://invalid.example.invalid",
+            "--dry-run",
+        ],
         PASSWORD,
-        "--config-file",
-        root.path().join("missing.json.age").to_str().unwrap(),
-        "--vault-url",
-        "http://invalid.example.invalid",
-        "--dry-run",
-    ]);
+    );
     assert!(
         output.status.success(),
         "{}",
@@ -89,17 +103,18 @@ fn dry_run_reports_nested_data_and_passkeys_without_disclosing_values() {
     }
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
 
-    let output = run(&[
-        "--db",
-        path.to_str().unwrap(),
-        "--password",
+    let output = run(
+        &[
+            "--db",
+            path.to_str().unwrap(),
+            "--config-file",
+            root.path().join("other.json.age").to_str().unwrap(),
+            "--vault-url",
+            "http://invalid.example.invalid",
+            "--bw-cli",
+        ],
         PASSWORD,
-        "--config-file",
-        root.path().join("other.json.age").to_str().unwrap(),
-        "--vault-url",
-        "http://invalid.example.invalid",
-        "--bw-cli",
-    ]);
+    );
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("\"event\":\"run_failed\""));
@@ -109,9 +124,33 @@ fn dry_run_reports_nested_data_and_passkeys_without_disclosing_values() {
 }
 
 #[test]
+fn cli_help_does_not_advertise_secret_arguments() {
+    let output = Command::new(env!("CARGO_BIN_EXE_mirrorvault"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(!help.contains("--password"));
+    assert!(!help.contains("--api-key"));
+}
+
+#[test]
+fn cli_rejects_secret_arguments() {
+    for argument in ["--password", "--api-key"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_mirrorvault"))
+            .arg(argument)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(argument));
+    }
+}
+
+#[test]
 fn mutation_modes_reject_dry_run_before_reading_input() {
     for mode in ["--bw-cli", "--bw-attachments"] {
-        let output = run(&[mode, "--dry-run"]);
+        let output = run(&[mode, "--dry-run"], "");
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be combined"));
     }
@@ -212,7 +251,8 @@ esac
         &serde_json::to_vec(&json!({"global": {
             "bw_cli": bw,
             "temp_dir": temp,
-            "key_dir": root.path().join("keys")
+            "key_dir": root.path().join("keys"),
+            "keepass_password": PASSWORD
         }}))
         .unwrap(),
         &config_identity,
@@ -232,8 +272,6 @@ esac
         command
             .args(["--vaultwarden-to-keepass", "--config-file"])
             .arg(&config)
-            .arg("--password")
-            .arg(PASSWORD)
             .arg("--backup-db")
             .arg(destination)
             .arg("--output-dir")

@@ -297,12 +297,15 @@ attachment download, the Rust CLI also compares the configured
 stops the run. If the CLI is logged in to another server, log out, configure
 the intended server, and log in again before retrying.
 
+Secret values are not accepted as CLI arguments. Configure KeePass passwords
+and Vaultwarden API keys in the age-encrypted `config.json.age`, or use the
+local web interface.
+
 ## Example dry-run for a single database
 
 ```bash
 scripts/mirror_keepass_to_vaultwarden \
   --db /path/to/nerdhirn.kdbx \
-  --password "the KeePass master password" \
   --org-name nerdhirn \
   --dry-run
 ```
