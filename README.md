@@ -16,15 +16,28 @@ The repository also includes a convenience launcher:
 scripts/mirror_keepass_to_vaultwarden --help
 ```
 
-The launcher builds and runs the Rust binary automatically. The Rust CLI provides native KeePass database opening, dry-run summaries,
-passkey fail-closed scanning, config permission enforcement, and the supported
-Bitwarden CLI encrypted import route. It reads `global.mode` (including the
-legacy aliases), allows `--vaultwarden-to-keepass` to override it, resolves
-each configured database's paths and credentials independently, and resolves
-organization names through the unlocked Bitwarden CLI when needed. The Rust
-CLI currently supports KeePass-to-Vaultwarden reports, `--bw-cli` imports,
-`--bw-attachments`, and an experimental reverse backup workflow. Direct API
-imports remain Python-only.
+The launcher builds and runs the Rust binary automatically. The Rust CLI
+provides native KeePass database opening, dry-run summaries, native passkey
+transfer with fail-closed validation, config permission enforcement, and the
+supported Bitwarden CLI encrypted import route. It reads `global.mode`
+(including the legacy aliases), allows `--vaultwarden-to-keepass` to override
+it, resolves each configured database's paths and credentials independently,
+and resolves organization names through the unlocked Bitwarden CLI when
+needed. The Rust CLI currently supports KeePass-to-Vaultwarden reports,
+`--bw-cli` imports, `--bw-attachments`, and an experimental reverse backup
+workflow. Direct API imports remain Python-only.
+
+Rust `--bw-cli` serializes the opened database directly to KeePass XML in
+memory; it does not require `keepassxc-cli`. It preserves nested group names
+as folders and entry string fields, including custom and protected fields.
+Bitwarden imports each entry as a login. KeePass history and binary attachments
+are not part of this XML importer and remain available through the separate
+`--bw-attachments` pass. The XML importer also omits group notes, tags,
+Auto-Type settings, custom metadata, override URLs, icons/colors, expiration
+state, and timestamps. The Rust serializer rejects unsupported group/entry
+metadata it can detect, as well as empty field names, whitespace-only values,
+and characters that cannot be represented in XML, before contacting the
+Bitwarden CLI.
 
 The experimental Rust `--vaultwarden-to-keepass` workflow needs further
 security and reliability work before production use. KeePass attachment and
@@ -33,16 +46,17 @@ script remains available as a legacy compatibility workflow.
 
 ### Rust parity checks
 
-Run `cargo test` for synthetic CLI dry runs, passkey rejection, FIFO handoffs,
-server-status checks, and KeePass attachment/history extraction. Run
+Run `cargo test` for synthetic CLI dry runs, passkey transfer/rejection, FIFO
+handoffs, server-status checks, and KeePass attachment/history extraction. Run
 `cargo test --test cli_parity -- --ignored` as well for reverse-backup tests
-using a mock Bitwarden CLI and real `age` (with `age-keygen -pq`) and OpenSSL.
+using a mock Bitwarden CLI and real `age` (with `age-keygen -pq`).
 These exercise encrypted staging, cleanup, attachment recovery, group mapping,
 and preservation of empty and populated existing KDBX files.
 
-These mock tests are not a live bidirectional round trip. Attachment uploads use the
-original KeePass filename as the FIFO basename, including spaces and Unicode,
-so the Bitwarden CLI can preserve and duplicate-check the name. The Python
+These mock tests are not a live bidirectional round trip. Attachment FIFO
+basenames are opaque and never contain KeePass filenames. The Bitwarden CLI
+cannot separately set an attachment filename, so KeePass-to-Vaultwarden attachment
+uploads fail explicitly rather than upload with a misleading name. The Python
 workflow remains necessary until parity is established. The existing
 Python live round-trip test is explicitly opt-in and requires a disposable
 local instance and test-only account; see [scripts/tests/README.md](scripts/tests/README.md).
@@ -56,14 +70,22 @@ are the only host requirements):
 scripts/test_docker_roundtrip
 ```
 
+**Verified outcome:** The live Docker round trip passed on 2026-12-01 using
+Vaultwarden 1.35.0, Bitwarden CLI 2025.12.0, age 1.3.1, KeePassXC 2.7.4, and
+Rust 1.100.1 with the pinned locked dependency set. It verified synthetic
+KeePass import, password and URL fields, attachment upload/download, reverse
+backups for both empty and populated destinations, byte-for-byte preservation
+of existing destination databases, and fail-closed passkey rejection. It does
+not verify usable passkey transfer or WebAuthn sign-in.
+
 This builds the Rust CLI/test runner, starts a disposable Vaultwarden instance,
 creates a random test-only account, and configures trusted local HTTPS automatically.
 It checks KeePass-to-Vaultwarden import, passwords, URLs, attachment names/content,
 and Vaultwarden-to-KeePass backups for empty and populated destinations, preserving
-the original files byte-for-byte. It also checks passkey detection and fail-closed
-rejection on both import routes without changing the live vault. **This is not
-passkey transfer or a WebAuthn sign-in test**; bidirectional passkey support is
-tracked in [issue #24](https://github.com/willjasen/mirrorvault/issues/24).
+the original files byte-for-byte. It also checks native P-256/ECDSA passkey transfer
+both ways and fail-closed rejection of unsupported passkey formats without changing
+the source or destination. The passkey mapping and test limitations are documented
+in [docs/passkey-transfer.md](docs/passkey-transfer.md).
 
 The Rust HTTPS client uses the system certificate trust store, including the
 test container's generated certificate; certificate validation is never disabled.
@@ -138,8 +160,10 @@ python -m pip install -r requirements.txt
 install -m 600 sample.config.json config.json
 ```
 
-Also install the command-line tools listed in `requirements.txt`: `age` with
-`age-keygen -pq` support, `openssl`, `bw`, and `keepassxc-cli`.
+Also install `bw`. The Rust CLI performs post-quantum age encryption natively
+and does not require `age`, `age-keygen`, `keepassxc-cli`, or `openssl`. The
+legacy Python workflow additionally requires `age` with `age-keygen -pq`
+support, `keepassxc-cli`, and `openssl`.
 
 Then fill in your `config.json` values or pass CLI flags directly. Shared
 Vaultwarden settings live under `global`; each entry in `keepass_databases`
@@ -230,8 +254,8 @@ Vaultwarden JSON exports, downloaded Vaultwarden attachments, KeePass validation
 JSON, KeePass XML exports, KeePass attachments, and generated history archives
 are staged in `temp/` as `.age` files.
 
-For every run, the script generates a fresh post-quantum age identity with
-`age-keygen -pq`. The private identity is kept in memory only and is discarded
+For every run, a fresh post-quantum age identity is generated (natively in Rust;
+the legacy Python script uses `age-keygen -pq`). The private identity is kept in memory only and is discarded
 when the run exits. Temporary sensitive payloads are encrypted and signed before
 being written under `temp/`.
 
@@ -282,17 +306,12 @@ is staged under `temp/` as signed age-encrypted data, then removed after the run
 The mutation-only `--bw-cli` and `--bw-attachments` workflows cannot be combined
 with `--dry-run`; those combinations stop before importing or uploading data.
 Dry-run summaries include a passkey count. Live KeePass-to-Vaultwarden imports
-stop before staging or contacting the target if a KeePassXC `KPEX_PASSKEY_*`
-credential is present. The KeePass XML importer treats these attributes as
-ordinary fields, which does not create a usable passkey; the project does not
-attempt an unverified conversion. To migrate access safely, keep the source
-KDBX and its passkeys unchanged, create a replacement passkey in Vaultwarden
-through the relying party's supported enrollment flow, and verify sign-in with
-the replacement before removing the old credential. Do not copy KeePassXC
-private-key fields into custom fields or stage an unencrypted KeePassXC
-`.passkey` export. If the relying party or destination does not support
-replacement passkeys, retain the source KDBX and continue using its passkey
-until a supported transfer path is available.
+use the native Bitwarden JSON passkey format for databases whose entries are all
+supported P-256/ECDSA passkeys. Vaultwarden-to-KeePass backups map native
+`login.fido2Credentials` records into protected KeePassXC `KPEX_PASSKEY_*`
+attributes. Unsupported algorithms or incomplete credentials stop before target
+changes or destination writes. Mixed databases containing both passkey and
+ordinary entries are explicitly rejected rather than partially migrated.
 
 Script and test indexes are in [scripts/README.md](scripts/README.md) and
 [scripts/tests/README.md](scripts/tests/README.md).
@@ -313,10 +332,11 @@ bw unlock --raw
   --bw-cli
 ```
 
-The script exports the KDBX through `keepassxc-cli` and immediately passes the
-XML to `bw import keepass2xml --organizationid ...`. Vaultwarden receives the
+The legacy Python script exports the KDBX through `keepassxc-cli`; the Rust
+CLI generates equivalent supported KeePass XML itself. Both immediately pass
+it to `bw import keepass2xml --organizationid ...`. Vaultwarden receives the
 Bitwarden-encrypted records; no plaintext cipher POST is used. Before the
-handoff, the script confirms that `bw status` reports the same server as
+handoff, the workflow confirms that `bw status` reports the same server as
 `vaultwarden_url`. The CLI session key is intentionally not stored in the
 repository. For a noninteractive shell, export it explicitly:
 

@@ -113,9 +113,9 @@ fn mutation_modes_reject_dry_run_before_reading_input() {
     }
 }
 
-// These tests use real age and OpenSSL, but a synthetic, local-only Bitwarden CLI.
+// These tests use real age, but a synthetic, local-only Bitwarden CLI.
 #[test]
-#[ignore = "requires age with post-quantum support and openssl"]
+#[ignore = "requires age with post-quantum support"]
 fn reverse_backup_cleans_staging_and_preserves_existing_databases() {
     let root = tempfile::tempdir().unwrap();
     let bw = root.path().join("mock-bw");

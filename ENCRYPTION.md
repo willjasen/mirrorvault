@@ -22,8 +22,10 @@ through a sanitized handoff name.
 
 ## Per-run age identity
 
-At the beginning of a run, the application executes `age-keygen -pq` to create
-a new post-quantum age identity. It derives the corresponding recipient in
+At the beginning of a run, the Rust application generates a new post-quantum
+age identity in memory with the `age` crate (`age::pq`, compatible with
+`age-keygen -pq`; the legacy Python script still shells out to it). Classical
+recipients are rejected rather than silently downgraded. It derives the corresponding recipient in
 memory and uses that recipient for every temporary artifact in that run.
 
 The private identity:

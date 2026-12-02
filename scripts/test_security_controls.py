@@ -39,7 +39,7 @@ def test_fifo_handoff_blocks_path_traversal() -> None:
             )
         actual_command = run.call_args.args[0]
         handoff_path = Path(actual_command[-1])
-        if handoff_path.name != "escaped.txt":
+        if handoff_path.name != "handoff":
             raise AssertionError(f"unexpected sanitized name: {handoff_path}")
         if staging_dir not in handoff_path.parents:
             raise AssertionError(f"handoff escaped staging directory: {handoff_path}")
@@ -51,15 +51,22 @@ def test_fifo_handoff_blocks_path_traversal() -> None:
 
 def test_attachment_names_and_duplicate_detection() -> None:
     names = {"Archive Notes 2026.txt", "Résumé_日本語.pdf"}
-    if mirror.safe_handoff_name("Archive Notes 2026.txt") != "Archive Notes 2026.txt":
-        raise AssertionError("space-containing attachment name was changed")
-    if mirror.safe_handoff_name("Résumé_日本語.pdf") != "Résumé_日本語.pdf":
-        raise AssertionError("Unicode attachment name was changed")
+    if mirror.safe_handoff_name("Archive Notes 2026.txt") != "handoff":
+        raise AssertionError("space-containing attachment name appeared in the handoff path")
+    if mirror.safe_handoff_name("Résumé_日本語.pdf") != "handoff":
+        raise AssertionError("Unicode attachment name appeared in the handoff path")
     if not mirror.attachment_name_exists("Archive Notes 2026.txt", names):
         raise AssertionError("existing attachment name was not recognized")
     names.add("new.bin")
     if not mirror.attachment_name_exists("new.bin", names):
         raise AssertionError("uploaded attachment name was not recorded")
+    try:
+        mirror.ensure_attachment_filename_supported()
+    except RuntimeError as exc:
+        if "filename" not in str(exc) or "FIFO" not in str(exc):
+            raise AssertionError("attachment filename support failure was not explicit") from exc
+    else:
+        raise AssertionError("attachment upload without filename support was accepted")
 
 
 def test_https_validation() -> None:

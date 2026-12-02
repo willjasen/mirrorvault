@@ -253,57 +253,23 @@ fn find_bw_org_id(name: &str, organizations: &[Value]) -> Option<String> {
     })
 }
 
-fn import_with_bw(
-    source: &SourceDatabase,
-    url: &str,
+fn import_keepass_xml_with_bw(
+    xml: &str,
     bw: &str,
+    organization_id: Option<&str>,
     temp_dir: &Path,
     key_dir: &Path,
-) -> Result<Option<String>> {
-    require_no_passkeys(&source.path, &source.password, source.key_file.as_deref())?;
-    if !security::command_exists(bw) {
-        bail!(
-            "Bitwarden CLI not found. Install it, configure the Vaultwarden server, unlock it, then rerun with --bw-cli."
-        );
-    }
-    configure_bw_server(url, bw)?;
-    if !security::command_exists("keepassxc-cli") {
-        bail!("keepassxc-cli is required for the supported encrypted import path.");
-    }
-    let org_id = resolve_bw_org_id(
-        source.organization_name.as_deref(),
-        source.organization_id.as_deref(),
-        bw,
-    )?;
+) -> Result<()> {
     with_private_staging_dir(temp_dir, |run_dir| {
         let (identity, recipient) = security::generate_age_identity()?;
         let xml_path = run_dir.join("keepass.xml.age");
-        let mut export = Command::new("keepassxc-cli");
-        export.arg("export").arg("-q");
-        if let Some(key_file) = source.key_file.as_deref() {
-            export.args(["-k"]).arg(key_file);
-        }
-        export.args(["-f", "xml"]).arg(&source.path);
-        export.stdin(std::process::Stdio::piped());
-        export.stdout(std::process::Stdio::piped());
-        export.stderr(std::process::Stdio::piped());
-        let mut child = export.spawn()?;
-        security::write_child_stdin(
-            &mut child,
-            format!("{}\n", source.password).as_bytes(),
-            "failed to provide KeePass password",
-        )?;
-        let output = child.wait_with_output()?;
-        if !output.status.success() {
-            bail!("KeePassXC export failed.");
-        }
-        security::encrypt_bytes(&output.stdout, &xml_path, &recipient)?;
+        security::encrypt_bytes(xml.as_bytes(), &xml_path, &recipient)?;
         security::sign_file(&xml_path, key_dir)?;
         let decrypted = security::decrypt_verified_file(&xml_path, &identity, key_dir)?;
         let mut command = vec![bw.to_string(), "import".to_string()];
-        if let Some(org_id) = org_id.as_deref() {
+        if let Some(organization_id) = organization_id {
             command.push("--organizationid".to_string());
-            command.push(org_id.to_string());
+            command.push(organization_id.to_string());
         }
         command.push("keepass2xml".to_string());
         command.push("{fifo}".to_string());
@@ -317,8 +283,82 @@ fn import_with_bw(
         {
             bail!("Bitwarden CLI sync failed after import.");
         }
-        Ok(org_id)
+        Ok(())
     })
+}
+
+fn import_with_bw(
+    source: &SourceDatabase,
+    url: &str,
+    bw: &str,
+    temp_dir: &Path,
+    key_dir: &Path,
+) -> Result<Option<String>> {
+    let database =
+        keepass::open_database(&source.path, &source.password, source.key_file.as_deref())?;
+    let passkey_count = keepass::count_passkeys(&database);
+    if passkey_count > 0 && passkey_count != keepass::count_entries(&database) {
+        bail!(
+            "KeePassXC passkey import stopped: mixed databases containing both passkeys and ordinary entries are not supported by the native passkey route. No Vaultwarden changes were made."
+        );
+    }
+    let passkey_json = if passkey_count > 0 {
+        Some(keepass::build_vaultwarden_passkey_import(&database).map_err(|error| {
+            anyhow::anyhow!(
+                "Import stopped: unsupported or incomplete KeePassXC passkey data; {} No Vaultwarden changes were made.",
+                error
+            )
+        })?)
+    } else {
+        None
+    };
+    let xml = if passkey_count == 0 {
+        Some(keepass::bitwarden_keepass_xml(&database)?)
+    } else {
+        None
+    };
+    if !security::command_exists(bw) {
+        bail!(
+            "Bitwarden CLI not found. Install it, configure the Vaultwarden server, unlock it, then rerun with --bw-cli."
+        );
+    }
+    configure_bw_server(url, bw)?;
+    let org_id = resolve_bw_org_id(
+        source.organization_name.as_deref(),
+        source.organization_id.as_deref(),
+        bw,
+    )?;
+    if let Some(passkey_json) = passkey_json {
+        with_private_staging_dir(temp_dir, |run_dir| {
+            let (identity, recipient) = security::generate_age_identity()?;
+            let import_path = run_dir.join("vaultwarden-passkeys.json.age");
+            security::encrypt_bytes(&passkey_json, &import_path, &recipient)?;
+            security::sign_file(&import_path, key_dir)?;
+            let decrypted = security::decrypt_verified_file(&import_path, &identity, key_dir)?;
+            let mut command = vec![bw.to_string(), "import".to_string()];
+            if let Some(org_id) = org_id.as_deref() {
+                command.push("--organizationid".to_string());
+                command.push(org_id.to_string());
+            }
+            command.push("bitwardenjson".to_string());
+            command.push("{fifo}".to_string());
+            security::run_with_fifo(&command, &decrypted, run_dir, "vaultwarden-passkeys.json")?;
+            if !Command::new(bw)
+                .arg("sync")
+                .output()
+                .context("could not run Bitwarden CLI sync")?
+                .status
+                .success()
+            {
+                bail!("Bitwarden CLI sync failed after native passkey import.");
+            }
+            Ok(())
+        })?;
+    } else {
+        let xml = xml.context("KeePass XML was not generated for the non-passkey import.")?;
+        import_keepass_xml_with_bw(&xml, bw, org_id.as_deref(), temp_dir, key_dir)?;
+    }
+    Ok(org_id)
 }
 
 fn source_databases(
@@ -406,6 +446,14 @@ fn validate_source_cardinality(sources: &[SourceDatabase], operation: &str) -> R
 
 fn attachment_name_exists(name: &str, existing_names: &std::collections::HashSet<String>) -> bool {
     existing_names.contains(name)
+}
+
+fn ensure_attachment_filename_supported() -> Result<()> {
+    bail!(
+        "Vaultwarden attachment upload cannot preserve the original KeePass filename: \
+         the available Bitwarden CLI upload mechanism derives the filename from the FIFO path. \
+         Refusing the upload to avoid a misleading name."
+    )
 }
 
 fn attach_preserved_data(
@@ -523,6 +571,7 @@ fn attach_preserved_data(
                 skipped += 1;
                 continue;
             }
+            ensure_attachment_filename_supported()?;
             let attachment_dir = tempfile::Builder::new()
                 .prefix(".entry-")
                 .tempdir_in(staging.path())
@@ -588,16 +637,20 @@ fn merge_attachment_metadata(
     for live in live_items {
         if let Some(attachments) = live.get("attachments") {
             let Some(list) = attachments.as_array() else {
-                bail!("Attachment metadata retrieval failed: attachments metadata is not an array.");
+                bail!(
+                    "Attachment metadata retrieval failed: attachments metadata is not an array."
+                );
             };
-            if !list.is_empty()
-                && live.get("id").and_then(|v| v.as_str()).is_none()
-            {
-                bail!("Attachment metadata retrieval failed: an attachment-bearing item has no identifier.");
+            if !list.is_empty() && live.get("id").and_then(|v| v.as_str()).is_none() {
+                bail!(
+                    "Attachment metadata retrieval failed: an attachment-bearing item has no identifier."
+                );
             }
             for attachment in list {
                 if attachment.get("id").and_then(|v| v.as_str()).is_none() {
-                    bail!("Attachment metadata retrieval failed: attachment identifier is missing.");
+                    bail!(
+                        "Attachment metadata retrieval failed: attachment identifier is missing."
+                    );
                 }
                 let filename = attachment
                     .get("fileName")
@@ -614,10 +667,14 @@ fn merge_attachment_metadata(
             let existing = item.get("attachments");
             if let Some(existing) = existing {
                 let Some(list) = existing.as_array() else {
-                    bail!("Attachment metadata retrieval failed: exported attachment metadata is not an array.");
+                    bail!(
+                        "Attachment metadata retrieval failed: exported attachment metadata is not an array."
+                    );
                 };
                 if !list.is_empty() && item.get("id").and_then(|v| v.as_str()).is_none() {
-                    bail!("Attachment metadata retrieval failed: an attachment-bearing exported item has no identifier.");
+                    bail!(
+                        "Attachment metadata retrieval failed: an attachment-bearing exported item has no identifier."
+                    );
                 }
             }
             if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
@@ -627,8 +684,13 @@ fn merge_attachment_metadata(
                     item.as_object_mut()
                         .unwrap()
                         .insert("attachments".to_string(), attachments.clone());
-                } else if existing.and_then(|v| v.as_array()).is_some_and(|list| !list.is_empty()) {
-                    bail!("Attachment metadata retrieval failed: attachment metadata is unavailable for an exported item.");
+                } else if existing
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|list| !list.is_empty())
+                {
+                    bail!(
+                        "Attachment metadata retrieval failed: attachment metadata is unavailable for an exported item."
+                    );
                 }
             }
         }
@@ -715,8 +777,9 @@ fn reverse_backup(
         if !listed.status.success() {
             bail!("Attachment metadata retrieval failed: `bw list items` returned an error.");
         }
-        let live_items = serde_json::from_slice::<Vec<serde_json::Value>>(&listed.stdout)
-            .context("Attachment metadata retrieval failed: `bw list items` returned malformed JSON.")?;
+        let live_items = serde_json::from_slice::<Vec<serde_json::Value>>(&listed.stdout).context(
+            "Attachment metadata retrieval failed: `bw list items` returned malformed JSON.",
+        )?;
         merge_attachment_metadata(&mut vault_export, &live_items)?;
         if resolved_org_id.is_none() {
             if let Some(items) = vault_export.get_mut("items").and_then(|v| v.as_array_mut()) {
@@ -751,7 +814,9 @@ fn reverse_backup(
                             .filter(|id| !id.is_empty())
                             .context("Attachment metadata is missing: attachment identifier is unavailable.")?;
                         if item_id.is_empty() {
-                            bail!("Attachment metadata is missing: item identifier is unavailable.");
+                            bail!(
+                                "Attachment metadata is missing: item identifier is unavailable."
+                            );
                         }
                         let mut command = vec![
                             bw.to_string(),
@@ -861,7 +926,11 @@ fn run() -> Result<()> {
         Mode::KeepassToVaultwarden => "keepass_to_vaultwarden",
         Mode::VaultwardenToKeepass => "vaultwarden_to_keepass",
     };
-    let database_count = if databases.is_empty() { 1 } else { databases.len() };
+    let database_count = if databases.is_empty() {
+        1
+    } else {
+        databases.len()
+    };
     report::run_started(report_mode, cli.dry_run, database_count);
     if mode == Mode::VaultwardenToKeepass {
         let output_dir = backup_output_dir(&cli, globals);
@@ -1082,6 +1151,13 @@ mod tests {
     }
 
     #[test]
+    fn attachment_upload_without_filename_support_fails_explicitly() {
+        let error = ensure_attachment_filename_supported().unwrap_err();
+        assert!(error.to_string().contains("cannot preserve"));
+        assert!(error.to_string().contains("FIFO"));
+    }
+
+    #[test]
     fn bitwarden_status_requires_unlocked_session_and_matching_server() {
         assert!(
             verify_bw_status(
@@ -1163,6 +1239,48 @@ mod tests {
             assert_eq!(result.is_err(), fail);
             assert!(!staging_path.unwrap().exists());
         }
+    }
+
+    #[test]
+    #[ignore = "requires age with post-quantum support and openssl"]
+    fn keepass_xml_is_encrypted_in_staging_and_streamed_without_plaintext_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let bw = root.path().join("mock-bw");
+        std::fs::write(
+            &bw,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = sync ]; then exit 0; fi
+[ "$1" = import ] && [ "$2" = keepass2xml ] || exit 2
+fifo=$3
+run_dir=$(dirname "$(dirname "$fifo")")
+test -f "$run_dir/keepass.xml.age"
+test -f "$run_dir/keepass.xml.age.sig"
+test ! -e "$run_dir/keepass.xml"
+xml=$(cat "$fifo")
+case "$xml" in
+  *'<Key>Title</Key><Value>Synthetic &amp; title</Value>'*) exit 0 ;;
+  *) exit 3 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bw, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut database = Database::new();
+        database.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Synthetic & title");
+            entry.set_protected(fields::PASSWORD, "synthetic-secret");
+        });
+        let xml = keepass::bitwarden_keepass_xml(&database).unwrap();
+        let temp_dir = root.path().join("temp");
+        let key_dir = root.path().join("keys");
+
+        import_keepass_xml_with_bw(&xml, bw.to_str().unwrap(), None, &temp_dir, &key_dir).unwrap();
+
+        assert_eq!(std::fs::read_dir(temp_dir).unwrap().count(), 0);
     }
 
     #[test]
