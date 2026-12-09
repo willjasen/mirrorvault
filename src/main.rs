@@ -939,6 +939,50 @@ fn backup_output_dir(cli: &Cli, globals: &BTreeMap<String, Value>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("exports"))
 }
 
+fn publish_owner_only_backup(staged: &Path, final_backup: &Path, overwrite: bool) -> Result<()> {
+    let parent = final_backup
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let mut published = tempfile::NamedTempFile::new_in(parent)
+        .context("could not create staged backup in output directory")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(published.path(), std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    let mut staged_file = std::fs::File::open(staged)
+        .with_context(|| format!("could not open staged backup {}", staged.display()))?;
+    std::io::copy(&mut staged_file, published.as_file_mut())
+        .with_context(|| format!("could not stage backup {}", final_backup.display()))?;
+    published
+        .as_file_mut()
+        .sync_all()
+        .with_context(|| format!("could not sync staged backup {}", final_backup.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(published.path(), std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    if overwrite {
+        published
+            .persist(final_backup)
+            .map_err(|error| error.error)
+            .with_context(|| format!("could not publish backup {}", final_backup.display()))?;
+    } else {
+        published
+            .persist_noclobber(final_backup)
+            .map_err(|error| error.error)
+            .with_context(|| format!("could not publish backup {}", final_backup.display()))?;
+    }
+    Ok(())
+}
+
 fn merge_attachment_metadata(
     vault_export: &mut serde_json::Value,
     live_items: &[serde_json::Value],
@@ -1203,7 +1247,7 @@ fn reverse_backup(
                 final_backup.display()
             );
         }
-        std::fs::copy(&temp_backup, &final_backup)?;
+        publish_owner_only_backup(&temp_backup, &final_backup, overwrite)?;
         let mut json = serde_json::to_value(&result)?;
         json.as_object_mut().unwrap().insert(
             "planned_backup".to_string(),
@@ -1440,6 +1484,36 @@ fn main() {
 mod tests {
     use super::*;
     use ::keepass::db::fields;
+
+    #[test]
+    #[cfg(unix)]
+    fn published_reverse_backup_is_owner_only_and_atomic() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged.kdbx");
+        let final_backup = dir.path().join("final.kdbx");
+        let mut file = std::fs::File::create(&staged).unwrap();
+        file.write_all(b"synthetic backup").unwrap();
+        file.flush().unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        publish_owner_only_backup(&staged, &final_backup, false).unwrap();
+
+        assert_eq!(std::fs::read(&final_backup).unwrap(), b"synthetic backup");
+        assert_eq!(
+            std::fs::metadata(&final_backup)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let error = publish_owner_only_backup(&staged, &final_backup, false).unwrap_err();
+        assert!(error.to_string().contains("could not publish backup"));
+    }
 
     #[cfg(unix)]
     fn receive_request(stream: &mut std::os::unix::net::UnixStream) -> Vec<u8> {
