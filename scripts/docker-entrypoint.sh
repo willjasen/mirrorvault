@@ -15,6 +15,14 @@ case "$gid" in
         exit 1
         ;;
 esac
+if [ "$uid" -eq 0 ]; then
+    echo "PUID must not be 0; the container must run as a non-root user." >&2
+    exit 1
+fi
+if [ "$gid" -eq 0 ]; then
+    echo "PGID must not be 0; the container must run as a non-root group." >&2
+    exit 1
+fi
 
 chown "$uid:$gid" /state /run/mirrorvault /tmp
 if ! chown "$uid:$gid" /exports 2>/dev/null && ! gosu "$uid:$gid" test -w /exports; then
