@@ -291,6 +291,75 @@ fn passkey_field(entry: &keepass::db::Entry, name: &str) -> Option<String> {
     entry.fields.get(name).map(|value| value.get().to_string())
 }
 
+fn decode_base64url(value: &str, description: &str) -> Result<Vec<u8>> {
+    if value.is_empty() {
+        bail!("Unsupported passkey: {description} is empty.");
+    }
+    URL_SAFE_NO_PAD
+        .decode(value)
+        .or_else(|_| URL_SAFE.decode(value))
+        .with_context(|| format!("Unsupported passkey: {description} is not valid base64url."))
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    if value.is_empty() || value.len() % 2 != 0 {
+        return None;
+    }
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let digits = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(digits, 16).ok()
+        })
+        .collect()
+}
+
+fn credential_id_from_vaultwarden(value: &str) -> Result<Vec<u8>> {
+    if let Some(encoded) = value.strip_prefix("b64.") {
+        return decode_base64url(encoded, "credential ID");
+    }
+    if value.len() == 36
+        && [8, 13, 18, 23]
+            .into_iter()
+            .all(|index| value.as_bytes().get(index) == Some(&b'-'))
+    {
+        let hex = value.replace('-', "");
+        return decode_hex(&hex)
+            .context("Unsupported Vaultwarden passkey: credential ID UUID is malformed.");
+    }
+    if value.len() % 2 == 0
+        && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && let Some(bytes) = decode_hex(value)
+    {
+        return Ok(bytes);
+    }
+    decode_base64url(value, "credential ID")
+}
+
+fn credential_id_to_keepass(value: &str) -> Result<String> {
+    Ok(URL_SAFE_NO_PAD.encode(credential_id_from_vaultwarden(value)?))
+}
+
+fn credential_id_to_vaultwarden(value: &str) -> Result<String> {
+    let bytes = decode_base64url(value, "KeePassXC credential ID")?;
+    if bytes.len() == 16 {
+        let hex = bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        return Ok(format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        ));
+    }
+    Ok(format!("b64.{}", URL_SAFE_NO_PAD.encode(bytes)))
+}
+
 fn is_p256_private_key_pem(pem: &str) -> Result<Vec<u8>> {
     let pem = pem.trim();
     if !pem.starts_with("-----BEGIN PRIVATE KEY-----")
@@ -360,8 +429,12 @@ pub fn build_vaultwarden_passkey_import(database: &Database) -> Result<Vec<u8>> 
         if let (Some(credential_id), Some(private_key), Some(relying_party), Some(username)) =
             (credential_id, private_key, relying_party, username)
         {
-            match private_key_pem_to_key_value(&private_key) {
-                Ok(key_value) => items.push(serde_json::json!({
+            let result = credential_id_to_vaultwarden(&credential_id).and_then(|credential_id| {
+                private_key_pem_to_key_value(&private_key)
+                    .map(|key_value| (credential_id, key_value))
+            });
+            match result {
+                Ok((credential_id, key_value)) => items.push(serde_json::json!({
                     "name": title,
                     "type": 1,
                     "reprompt": 0,
@@ -823,9 +896,10 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
                                 "Unsupported Vaultwarden passkey algorithm; only public-key ECDSA P-256 is supported."
                             );
                         }
+                        let credential_id = credential_id_to_keepass(credential_id)?;
                         let private_key = key_value_to_private_key_pem(key_value)?;
                         entry.edit(|entry| {
-                            entry.set_unprotected("KPEX_PASSKEY_CREDENTIAL_ID", credential_id);
+                            entry.set_unprotected("KPEX_PASSKEY_CREDENTIAL_ID", &credential_id);
                             entry.set_unprotected("KPEX_PASSKEY_RELYING_PARTY", rp_id);
                             if let Some(user_name) = user_name {
                                 entry.set_unprotected("KPEX_PASSKEY_USERNAME", user_name);
@@ -991,6 +1065,96 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
 mod tests {
     use super::*;
     use keepass::db::fields;
+
+    #[test]
+    fn credential_ids_round_trip_between_keepass_and_vaultwarden_formats() {
+        let uuid_bytes = [
+            0xa3, 0xe1, 0x5f, 0x8b, 0x27, 0xc1, 0x42, 0xae, 0x90, 0xcf, 0xa6, 0x15, 0xad, 0x87,
+            0x85, 0x4f,
+        ];
+        let keepass_id = URL_SAFE_NO_PAD.encode(uuid_bytes);
+        let vaultwarden_id = "a3e15f8b-27c1-42ae-90cf-a615ad87854f";
+
+        assert_eq!(
+            credential_id_to_vaultwarden(&keepass_id).unwrap(),
+            vaultwarden_id
+        );
+        assert_eq!(
+            credential_id_to_keepass(vaultwarden_id).unwrap(),
+            keepass_id
+        );
+        assert_eq!(
+            credential_id_to_keepass(&format!("b64.{keepass_id}")).unwrap(),
+            keepass_id
+        );
+        assert_eq!(
+            credential_id_to_keepass("a3e15f8b27c142ae90cfa615ad87854f").unwrap(),
+            keepass_id
+        );
+
+        let arbitrary_id = URL_SAFE_NO_PAD.encode([0x01, 0x02, 0x03, 0x04]);
+        let vaultwarden_arbitrary_id = format!("b64.{arbitrary_id}");
+        assert_eq!(
+            credential_id_to_vaultwarden(&arbitrary_id).unwrap(),
+            vaultwarden_arbitrary_id
+        );
+        assert_eq!(
+            credential_id_to_keepass(&vaultwarden_arbitrary_id).unwrap(),
+            arbitrary_id
+        );
+        assert!(credential_id_to_keepass("b64.").is_err());
+        assert!(credential_id_to_vaultwarden("").is_err());
+        assert!(credential_id_to_keepass("not a credential id").is_err());
+    }
+
+    #[test]
+    fn passkey_import_and_backup_use_the_canonical_credential_id() {
+        const PRIVATE_KEY_VALUE: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgmr4GQQjerojFuf0ZouOuUllMvAwxZSZAfB6gwDYcLiehRANCAAT0WR5zVSp6ieusvjkLkzaGc7fjGBmwpiuLPxR_d-ZjqMI9L2DKh-takp6wGt2x0n4jzr1KA352NZg0vjZX9CHh";
+        let uuid_bytes = [
+            0xa3, 0xe1, 0x5f, 0x8b, 0x27, 0xc1, 0x42, 0xae, 0x90, 0xcf, 0xa6, 0x15, 0xad, 0x87,
+            0x85, 0x4f,
+        ];
+        let keepass_id = URL_SAFE_NO_PAD.encode(uuid_bytes);
+        let der = URL_SAFE_NO_PAD.decode(PRIVATE_KEY_VALUE).unwrap();
+        let pem_body = STANDARD.encode(der);
+        let pem = format!("-----BEGIN PRIVATE KEY-----\n{pem_body}\n-----END PRIVATE KEY-----\n");
+
+        let mut database = Database::new();
+        database.root_mut().add_entry().edit(|entry| {
+            entry.set_unprotected(fields::TITLE, "Synthetic passkey");
+            entry.set_unprotected(fields::USERNAME, "synthetic-user");
+            entry.set_unprotected("KPEX_PASSKEY_CREDENTIAL_ID", &keepass_id);
+            entry.set_protected("KPEX_PASSKEY_PRIVATE_KEY_PEM", &pem);
+            entry.set_unprotected("KPEX_PASSKEY_RELYING_PARTY", "example.test");
+            entry.set_unprotected("KPEX_PASSKEY_USERNAME", "synthetic-user");
+        });
+
+        let imported: Value =
+            serde_json::from_slice(&build_vaultwarden_passkey_import(&database).unwrap()).unwrap();
+        assert_eq!(
+            imported["items"][0]["login"]["fido2Credentials"][0]["credentialId"],
+            "a3e15f8b-27c1-42ae-90cf-a615ad87854f"
+        );
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let backup_path = temp_dir.path().join("backup.kdbx");
+        backup_vaultwarden_to_keepass(&imported, &backup_path, "synthetic-password", None, false)
+            .unwrap();
+        let restored = open_database(&backup_path, "synthetic-password", None).unwrap();
+        let root = restored.root();
+        let entry = root
+            .entries()
+            .find(|entry| entry.get_title() == Some("Synthetic passkey"))
+            .unwrap();
+        assert_eq!(
+            entry
+                .fields
+                .get("KPEX_PASSKEY_CREDENTIAL_ID")
+                .map(|value| value.get().to_string())
+                .as_deref(),
+            Some(keepass_id.as_str())
+        );
+    }
 
     #[test]
     fn detects_passkey_fields_without_serializing_values() {
