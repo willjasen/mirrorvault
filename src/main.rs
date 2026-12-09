@@ -939,50 +939,6 @@ fn backup_output_dir(cli: &Cli, globals: &BTreeMap<String, Value>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("exports"))
 }
 
-fn publish_owner_only_backup(staged: &Path, final_backup: &Path, overwrite: bool) -> Result<()> {
-    let parent = final_backup
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-
-    let mut published = tempfile::NamedTempFile::new_in(parent)
-        .context("could not create staged backup in output directory")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(published.path(), std::fs::Permissions::from_mode(0o600))?;
-    }
-
-    let mut staged_file = std::fs::File::open(staged)
-        .with_context(|| format!("could not open staged backup {}", staged.display()))?;
-    std::io::copy(&mut staged_file, published.as_file_mut())
-        .with_context(|| format!("could not stage backup {}", final_backup.display()))?;
-    published
-        .as_file_mut()
-        .sync_all()
-        .with_context(|| format!("could not sync staged backup {}", final_backup.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(published.path(), std::fs::Permissions::from_mode(0o600))?;
-    }
-
-    if overwrite {
-        published
-            .persist(final_backup)
-            .map_err(|error| error.error)
-            .with_context(|| format!("could not publish backup {}", final_backup.display()))?;
-    } else {
-        published
-            .persist_noclobber(final_backup)
-            .map_err(|error| error.error)
-            .with_context(|| format!("could not publish backup {}", final_backup.display()))?;
-    }
-    Ok(())
-}
-
 fn merge_attachment_metadata(
     vault_export: &mut serde_json::Value,
     live_items: &[serde_json::Value],
@@ -1059,6 +1015,54 @@ fn merge_attachment_metadata(
     Ok(())
 }
 
+fn publish_backup(source: &Path, destination: &Path, overwrite: bool) -> Result<()> {
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)
+        .context("could not create backup publication staging file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(staged.path(), std::fs::Permissions::from_mode(0o600))
+            .context("could not restrict backup publication staging file")?;
+    }
+    let mut source_file = std::fs::File::open(source).context("could not open completed backup")?;
+    std::io::copy(&mut source_file, staged.as_file_mut())
+        .context("could not stage completed backup")?;
+    staged
+        .as_file_mut()
+        .sync_all()
+        .context("could not sync completed backup")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(staged.path(), std::fs::Permissions::from_mode(0o600))
+            .context("could not restrict completed backup")?;
+    }
+
+    if overwrite {
+        staged
+            .persist(destination)
+            .map_err(|error| error.error)
+            .with_context(|| format!("could not publish {}", destination.display()))?;
+    } else {
+        match staged.persist_noclobber(destination) {
+            Ok(_) => {}
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                bail!(
+                    "{} already exists. Pass --overwrite-backup to replace it.",
+                    destination.display()
+                );
+            }
+            Err(error) => {
+                return Err(error.error)
+                    .with_context(|| format!("could not publish {}", destination.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn reverse_backup(
     output_dir: &Path,
     temp_dir: &Path,
@@ -1094,7 +1098,12 @@ fn reverse_backup(
     let status_text = String::from_utf8_lossy(&status.stdout);
     verify_bw_status_for_server(&status_text, vault_url)?;
 
-    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let now = chrono::Utc::now();
+    let timestamp = format!(
+        "{}-{:09}",
+        now.format("%Y%m%d-%H%M%S"),
+        now.timestamp_subsec_nanos()
+    );
     with_private_staging_dir(temp_dir, |run_dir| {
         let resolved_org_id = resolve_bw_org_id(organization_name, organization_id, bw)?;
         let (identity, recipient) = &security::transfer_identities()?.keepass;
@@ -1241,13 +1250,7 @@ fn reverse_backup(
         if let Some(parent) = final_backup.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        if final_backup.exists() && !overwrite {
-            bail!(
-                "{} already exists. Pass --overwrite-backup to replace it.",
-                final_backup.display()
-            );
-        }
-        publish_owner_only_backup(&temp_backup, &final_backup, overwrite)?;
+        publish_backup(&temp_backup, &final_backup, overwrite)?;
         let mut json = serde_json::to_value(&result)?;
         json.as_object_mut().unwrap().insert(
             "planned_backup".to_string(),
@@ -1499,7 +1502,7 @@ mod tests {
         file.flush().unwrap();
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        publish_owner_only_backup(&staged, &final_backup, false).unwrap();
+        publish_backup(&staged, &final_backup, false).unwrap();
 
         assert_eq!(std::fs::read(&final_backup).unwrap(), b"synthetic backup");
         assert_eq!(
@@ -1511,8 +1514,8 @@ mod tests {
             0o600
         );
 
-        let error = publish_owner_only_backup(&staged, &final_backup, false).unwrap_err();
-        assert!(error.to_string().contains("could not publish backup"));
+        let error = publish_backup(&staged, &final_backup, false).unwrap_err();
+        assert!(error.to_string().contains("already exists"));
     }
 
     #[cfg(unix)]
@@ -1802,6 +1805,50 @@ mod tests {
             assert_eq!(result.is_err(), fail);
             assert!(!staging_path.unwrap().exists());
         }
+    }
+
+    #[test]
+    fn concurrent_backup_publication_has_one_winner_without_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("completed.kdbx");
+        let destination = root.path().join("published.kdbx");
+        std::fs::write(&source, b"synthetic backup").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let source = source.clone();
+            let destination = destination.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                publish_backup(&source, &destination, false)
+            }));
+        }
+
+        let mut successes = 0;
+        for handle in handles {
+            if handle.join().unwrap().is_ok() {
+                successes += 1;
+            }
+        }
+        assert_eq!(successes, 1);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"synthetic backup");
+    }
+
+    #[test]
+    fn backup_publication_preserves_existing_file_or_replaces_it_when_requested() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("completed.kdbx");
+        let destination = root.path().join("published.kdbx");
+        std::fs::write(&source, b"new backup").unwrap();
+        std::fs::write(&destination, b"existing backup").unwrap();
+
+        let error = publish_backup(&source, &destination, false).unwrap_err();
+        assert!(error.to_string().contains("already exists"));
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing backup");
+
+        publish_backup(&source, &destination, true).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new backup");
     }
 
     #[test]
