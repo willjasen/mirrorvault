@@ -1020,6 +1020,12 @@ fn publish_backup(source: &Path, destination: &Path, overwrite: bool) -> Result<
     std::fs::create_dir_all(parent)?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)
         .context("could not create backup publication staging file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(staged.path(), std::fs::Permissions::from_mode(0o600))
+            .context("could not restrict backup publication staging file")?;
+    }
     let mut source_file = std::fs::File::open(source).context("could not open completed backup")?;
     std::io::copy(&mut source_file, staged.as_file_mut())
         .context("could not stage completed backup")?;
@@ -1027,6 +1033,12 @@ fn publish_backup(source: &Path, destination: &Path, overwrite: bool) -> Result<
         .as_file_mut()
         .sync_all()
         .context("could not sync completed backup")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(staged.path(), std::fs::Permissions::from_mode(0o600))
+            .context("could not restrict completed backup")?;
+    }
 
     if overwrite {
         staged
@@ -1475,6 +1487,36 @@ fn main() {
 mod tests {
     use super::*;
     use ::keepass::db::fields;
+
+    #[test]
+    #[cfg(unix)]
+    fn published_reverse_backup_is_owner_only_and_atomic() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged.kdbx");
+        let final_backup = dir.path().join("final.kdbx");
+        let mut file = std::fs::File::create(&staged).unwrap();
+        file.write_all(b"synthetic backup").unwrap();
+        file.flush().unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        publish_backup(&staged, &final_backup, false).unwrap();
+
+        assert_eq!(std::fs::read(&final_backup).unwrap(), b"synthetic backup");
+        assert_eq!(
+            std::fs::metadata(&final_backup)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let error = publish_backup(&staged, &final_backup, false).unwrap_err();
+        assert!(error.to_string().contains("already exists"));
+    }
 
     #[cfg(unix)]
     fn receive_request(stream: &mut std::os::unix::net::UnixStream) -> Vec<u8> {

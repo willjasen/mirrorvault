@@ -967,6 +967,12 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
     }
     let mut file =
         File::create(db_path).with_context(|| format!("could not create {}", db_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(db_path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("could not restrict {}", db_path.display()))?;
+    }
     database
         .save(&mut file, key)
         .map_err(|error| anyhow::anyhow!("could not save KDBX: {error}"))?;
@@ -1238,6 +1244,14 @@ mod tests {
             &attachment_data,
         )
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         assert_eq!(result.counts["logins"], 2);
         assert_eq!(result.counts["cards"], 1);
         assert_eq!(result.counts["identities"], 1);
