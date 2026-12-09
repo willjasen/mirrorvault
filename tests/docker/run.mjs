@@ -207,7 +207,8 @@ async function authenticateImportedPasskey(env) {
     const origin = `http://localhost:${rp.address().port}`;
     browser = await puppeteer.launch({
       executablePath: "/usr/bin/chromium",
-      args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      headless: false,
+      args: ["--no-sandbox", "--disable-dev-shm-usage", "--ignore-certificate-errors"],
     });
     const page = await browser.newPage();
     const cdp = await page.createCDPSession();
@@ -271,6 +272,104 @@ async function authenticateImportedPasskey(env) {
   }
 }
 
+async function inspectExtension(email, password) {
+  const browser = await puppeteer.launch({
+    executablePath: "/usr/bin/chromium",
+    headless: false,
+    args: [
+      "--no-sandbox",
+      "--disable-dev-shm-usage",
+      "--ignore-certificate-errors",
+      "--disable-extensions-except=/opt/bitwarden-extension",
+      "--load-extension=/opt/bitwarden-extension",
+    ],
+  });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+    const targets = browser.targets();
+    const extensionTarget = targets.find((target) => target.url().startsWith("chrome-extension://"));
+    if (!extensionTarget) throw new Error("Pinned Bitwarden extension did not load");
+    const extensionOrigin = extensionTarget.url().match(/^chrome-extension:\/\/[^/]+/)?.[0];
+    if (!extensionOrigin) throw new Error("Could not determine the extension origin");
+    const page = await browser.newPage();
+    await page.goto(`${extensionOrigin}/popup/index.html`);
+    await new Promise((resolve) => setTimeout(resolve, 10000));
+    const loginButton = await page.evaluate(() => {
+      const button = [...document.querySelectorAll("button")]
+        .find((candidate) => candidate.innerText.trim() === "Log in");
+      if (!button) return false;
+      button.click();
+      return true;
+    });
+    if (!loginButton) throw new Error("Pinned Bitwarden extension did not show its login action");
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    const serverButtonClicked = await page.evaluate(() => {
+      const button = [...document.querySelectorAll("button")]
+        .find((candidate) => candidate.innerText.trim() === "bitwarden.com");
+      if (!button) return false;
+      button.click();
+      return true;
+    });
+    if (serverButtonClicked) await new Promise((resolve) => setTimeout(resolve, 3000));
+    const selfHostedClicked = await page.evaluate(() => {
+      const button = [...document.querySelectorAll("button")]
+        .find((candidate) => candidate.innerText.trim() === "self-hosted");
+      if (!button) return false;
+      button.click();
+      return true;
+    });
+    if (selfHostedClicked) await new Promise((resolve) => setTimeout(resolve, 3000));
+    const serverUrlField = await page.$("#self_hosted_env_settings_form_input_base_url");
+    if (!serverUrlField) throw new Error("Pinned Bitwarden extension did not show the self-hosted URL field");
+    await serverUrlField.type("https://localhost:8443");
+    const savedServer = await page.evaluate(() => {
+      const button = [...document.querySelectorAll("button")]
+        .find((candidate) => candidate.innerText.trim() === "Save");
+      if (!button) return false;
+      button.click();
+      return true;
+    });
+    if (!savedServer) throw new Error("Pinned Bitwarden extension did not show the Save action");
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+
+    await page.waitForSelector("#bit-input-0", { timeout: 10000 });
+    await page.type("#bit-input-0", email);
+    const continued = await page.evaluate(() => {
+      const button = [...document.querySelectorAll("button")]
+        .find((candidate) => candidate.innerText.trim() === "Continue");
+      if (!button) return false;
+      button.click();
+      return true;
+    });
+    if (!continued) throw new Error("Pinned Bitwarden extension did not show Continue");
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+
+    await page.waitForSelector("#bit-input-1", { timeout: 10000 });
+    await page.type("#bit-input-1", password);
+    const submitted = await page.evaluate(() => {
+      const button = [...document.querySelectorAll("button")]
+        .find((candidate) => candidate.innerText.includes("Log in with master password"));
+      if (!button) return false;
+      button.click();
+      return true;
+    });
+    if (!submitted) throw new Error("Pinned Bitwarden extension did not show the master-password login action");
+    await new Promise((resolve) => setTimeout(resolve, 15000));
+    const snapshot = await page.evaluate(() => ({
+      title: document.title,
+      url: location.href,
+      bodyText: document.body?.innerText?.slice(0, 4000),
+    }));
+    console.log(`EXTENSION_SNAPSHOT:${JSON.stringify(snapshot)}`);
+    if (!snapshot.bodyText.includes("Synthetic supported passkey")) {
+      throw new Error("Pinned Bitwarden extension did not synchronize the imported synthetic passkey");
+    }
+    console.log("PASS: pinned Bitwarden extension synchronized and displayed the imported synthetic passkey.");
+  } finally {
+    await browser.close();
+  }
+}
+
 async function main() {
   mkdirSync("/work/bw", { mode: 0o700 });
   console.log("Waiting for disposable Vaultwarden.");
@@ -299,6 +398,7 @@ async function main() {
   delete testEnv.BW_PASSWORD;
   await command("live-round-trip", ["--ignored", "--exact", "--nocapture",
     "rust_live_round_trip_preserves_attachments_history_and_destinations"], testEnv, true);
+  await inspectExtension(email, password);
   console.log("Authenticating the imported synthetic passkey against a local relying party.");
   await authenticateImportedPasskey(testEnv);
   console.log("PASS: browser WebAuthn assertion verified against the original synthetic public key.");

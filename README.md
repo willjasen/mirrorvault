@@ -80,9 +80,11 @@ milestones without printing CLI output or account data. The test verifies KeePas
 login/folder import, attachment and history preservation, reverse backups for
 empty and populated destinations, byte-for-byte preservation of existing
 destination databases, supported P-256 passkey import, and fail-closed rejection
-of unsupported passkey formats. It also verifies a browser WebAuthn assertion
-using the imported passkey in a virtual authenticator, but does not exercise the
-Bitwarden browser extension. Passkey IDs are normalized from KeePassXC's
+of unsupported passkey formats. It verifies a pinned Bitwarden Chromium extension
+by logging into the disposable account and confirming that the imported passkey
+item is synchronized and visible. It also verifies a browser WebAuthn assertion
+using the imported passkey in a virtual authenticator. The test does not claim
+that the extension completed an actual passkey autofill/sign-in gesture. Passkey IDs are normalized from KeePassXC's
 base64url byte representation into Bitwarden's credential ID format in both
 transfer directions.
 

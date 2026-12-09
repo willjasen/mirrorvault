@@ -38,8 +38,10 @@ and passkeys is rejected without partial import. Synthetic tests verify the
 credential ID format conversion and that Vaultwarden retains structured
 `fido2Credentials`. The Docker test also loads the imported credential into a
 Chromium virtual authenticator and verifies its WebAuthn assertion against the
-original synthetic public key. It does not exercise Bitwarden browser-extension
-autofill or its user interface.
+original synthetic public key. It also loads a pinned Bitwarden Chromium
+extension, configures it for the disposable self-hosted server, logs in, and
+confirms that the synchronized passkey item is visible. It does not yet verify
+an actual passkey autofill/sign-in gesture through the extension.
 Unsupported algorithms, incomplete credentials, and malformed P-256 key
 material are rejected explicitly.
 
