@@ -8,7 +8,7 @@ JSON `login.fido2Credentials` representation:
 
 | Authentication-critical field | KeePassXC | Vaultwarden/Bitwarden |
 | --- | --- | --- |
-| Credential ID | `KPEX_PASSKEY_CREDENTIAL_ID` | `credentialId` |
+| Credential ID | base64url-encoded bytes in `KPEX_PASSKEY_CREDENTIAL_ID` | UUID text for 16-byte IDs; `b64.`-prefixed base64url otherwise |
 | Relying-party ID | `KPEX_PASSKEY_RELYING_PARTY` | `rpId` |
 | User handle | `KPEX_PASSKEY_USER_HANDLE` | `userHandle` |
 | Username | `KPEX_PASSKEY_USERNAME` | `userName` |
@@ -16,9 +16,13 @@ JSON `login.fido2Credentials` representation:
 | Key type/algorithm/curve | P-256 ECDSA defaults | `keyType`, `keyAlgorithm`, `keyCurve` |
 | Counter and display metadata | additional `KPEX_PASSKEY_*` fields | `counter`, `rpName`, `userDisplayName`, `discoverable`, `creationDate` |
 
-The private key is a PKCS#8 PEM object in KeePassXC and base64url/base64 DER
-`keyValue` in Bitwarden JSON. The implementation accepts only `public-key`,
-`ECDSA`, `P-256`, and P-256 OID-bearing PKCS#8 keys.
+KeePassXC stores credential IDs as base64url-encoded bytes. The transfer
+converts 16-byte IDs to UUID text for the Bitwarden JSON import format and uses
+the `b64.` form for other IDs; the reverse path accepts UUID, `b64.`, bare hex,
+and base64url representations. The private key is a PKCS#8 PEM object in
+KeePassXC and base64url/base64 DER `keyValue` in Bitwarden JSON. The
+implementation accepts only `public-key`, `ECDSA`, `P-256`, and P-256
+OID-bearing PKCS#8 keys.
 
 ## Transfer routes
 
@@ -30,8 +34,14 @@ encrypted KDBX backup.
 
 The test matrix currently supports passkey-only databases in the
 KeePassXC-to-Vaultwarden direction. A mixed database containing ordinary entries
-and passkeys is rejected without partial import. Unsupported algorithms,
-incomplete credentials, and malformed P-256 key material are rejected explicitly.
+and passkeys is rejected without partial import. Synthetic tests verify the
+credential ID format conversion and that Vaultwarden retains structured
+`fido2Credentials`. The Docker test also loads the imported credential into a
+Chromium virtual authenticator and verifies its WebAuthn assertion against the
+original synthetic public key. It does not exercise Bitwarden browser-extension
+autofill or its user interface.
+Unsupported algorithms, incomplete credentials, and malformed P-256 key
+material are rejected explicitly.
 
 ## Tested versions
 

@@ -1,11 +1,12 @@
-// Provisioning uses Node's crypto/HTTPS APIs; all workflow assertions run in Rust.
+// Provisioning and browser authentication use Node; migration assertions run in Rust.
 import { spawn } from "node:child_process";
-import { createCipheriv, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
+import { createCipheriv, createHash, createHmac, createPublicKey, pbkdf2Sync, randomBytes, verify } from "node:crypto";
 import { writeFileSync, mkdirSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { createInterface } from "node:readline";
 import selfsigned from "/usr/local/lib/node_modules/selfsigned/index.js";
+import puppeteer from "/usr/local/lib/node_modules/puppeteer-core/lib/esm/puppeteer/puppeteer-core.js";
 
 const url = "https://localhost:8443";
 const testProgress = new Map([
@@ -164,6 +165,112 @@ async function register(certificate, email, password) {
   });
 }
 
+async function authenticateImportedPasskey(env) {
+  const output = await command("bw", ["list", "items", "--raw"], env);
+  let items;
+  try {
+    items = JSON.parse(output);
+  } catch {
+    throw new Error("Bitwarden returned invalid item JSON");
+  }
+  const matches = items.filter((item) => item.name === "Synthetic supported passkey");
+  if (matches.length !== 1 || matches[0].login.fido2Credentials?.length !== 1) {
+    throw new Error("Expected one imported synthetic passkey");
+  }
+  const credential = matches[0].login.fido2Credentials[0];
+  if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(credential.credentialId)
+      || credential.rpId !== "localhost" || credential.keyAlgorithm !== "ECDSA"
+      || credential.keyCurve !== "P-256") {
+    throw new Error("Imported passkey has unexpected authentication metadata");
+  }
+  const credentialId = Buffer.from(credential.credentialId.replaceAll("-", ""), "hex");
+  const userHandle = Buffer.from(credential.userHandle, "base64url");
+  const expectedUserHandle = Buffer.from(
+    "aTFtdmFnOHYtS2dxVEJ0by1rSFpLWGg0enlTVC1iUVJReDZ5czJXa3c2aw", "base64url");
+  if (!userHandle.equals(expectedUserHandle)) throw new Error("Imported user handle changed");
+
+  // This public key belongs to the synthetic KeePass fixture, not the imported key.
+  const publicKey = createPublicKey({
+    key: Buffer.from("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9Fkec1UqeonrrL45C5M2hnO34xgZsKYriz8Uf3fmY6jCPS9gyofrWpKesBrdsdJ+I869SgN+djWYNL42V/Qh4Q==", "base64"),
+    format: "der", type: "spki",
+  });
+  const rp = http.createServer((request, response) => {
+    response.writeHead(200, { "Content-Type": "text/html" });
+    response.end("<!doctype html><title>Disposable WebAuthn relying party</title>");
+  });
+  let browser;
+  try {
+    await new Promise((resolve, reject) => {
+      rp.once("error", reject);
+      rp.listen(0, "localhost", resolve);
+    });
+    const origin = `http://localhost:${rp.address().port}`;
+    browser = await puppeteer.launch({
+      executablePath: "/usr/bin/chromium",
+      args: ["--no-sandbox", "--disable-dev-shm-usage"],
+    });
+    const page = await browser.newPage();
+    const cdp = await page.createCDPSession();
+    await cdp.send("WebAuthn.enable");
+    const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", {
+      options: {
+        protocol: "ctap2", transport: "internal", hasResidentKey: true,
+        hasUserVerification: true, isUserVerified: true,
+      },
+    });
+    await cdp.send("WebAuthn.addCredential", {
+      authenticatorId,
+      credential: {
+        credentialId: credentialId.toString("base64"),
+        isResidentCredential: true,
+        rpId: credential.rpId,
+        privateKey: Buffer.from(credential.keyValue, "base64url").toString("base64"),
+        userHandle: userHandle.toString("base64"),
+        signCount: 0,
+      },
+    });
+    await page.goto(origin);
+    const challenge = randomBytes(32);
+    const assertion = await page.evaluate(async ({ challenge, credentialId }) => {
+      const decode = (value) => Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+      const encode = (value) => btoa(String.fromCharCode(...new Uint8Array(value)));
+      const result = await navigator.credentials.get({ publicKey: {
+        challenge: decode(challenge),
+        rpId: "localhost",
+        allowCredentials: [{ type: "public-key", id: decode(credentialId) }],
+        userVerification: "required",
+        timeout: 10000,
+      } });
+      return {
+        id: encode(result.rawId),
+        clientData: encode(result.response.clientDataJSON),
+        authenticatorData: encode(result.response.authenticatorData),
+        signature: encode(result.response.signature),
+        userHandle: result.response.userHandle && encode(result.response.userHandle),
+      };
+    }, { challenge: challenge.toString("base64"), credentialId: credentialId.toString("base64") });
+    const clientDataBytes = Buffer.from(assertion.clientData, "base64");
+    const clientData = JSON.parse(clientDataBytes);
+    const authenticatorData = Buffer.from(assertion.authenticatorData, "base64");
+    if (!Buffer.from(assertion.id, "base64").equals(credentialId)
+        || !assertion.userHandle || !Buffer.from(assertion.userHandle, "base64").equals(expectedUserHandle)
+        || clientData.type !== "webauthn.get" || clientData.origin !== origin
+        || clientData.challenge !== challenge.toString("base64url")
+        || authenticatorData.length < 37
+        || !authenticatorData.subarray(0, 32).equals(createHash("sha256").update("localhost").digest())
+        || (authenticatorData[32] & 0x05) !== 0x05) {
+      throw new Error("WebAuthn assertion did not match the relying-party request");
+    }
+    const signed = Buffer.concat([authenticatorData, createHash("sha256").update(clientDataBytes).digest()]);
+    if (!verify("sha256", signed, publicKey, Buffer.from(assertion.signature, "base64"))) {
+      throw new Error("Imported passkey produced an invalid WebAuthn signature");
+    }
+  } finally {
+    await browser?.close();
+    if (rp.listening) await new Promise((resolve) => rp.close(resolve));
+  }
+}
+
 async function main() {
   mkdirSync("/work/bw", { mode: 0o700 });
   console.log("Waiting for disposable Vaultwarden.");
@@ -192,6 +299,9 @@ async function main() {
   delete testEnv.BW_PASSWORD;
   await command("live-round-trip", ["--ignored", "--exact", "--nocapture",
     "rust_live_round_trip_preserves_attachments_history_and_destinations"], testEnv, true);
+  console.log("Authenticating the imported synthetic passkey against a local relying party.");
+  await authenticateImportedPasskey(testEnv);
+  console.log("PASS: browser WebAuthn assertion verified against the original synthetic public key.");
   console.log("PASS: login/folder import, attachment and history preservation, reverse attachment recovery/backups, destination preservation, and passkey checks.");
 }
 

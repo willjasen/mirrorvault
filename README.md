@@ -80,10 +80,11 @@ milestones without printing CLI output or account data. The test verifies KeePas
 login/folder import, attachment and history preservation, reverse backups for
 empty and populated destinations, byte-for-byte preservation of existing
 destination databases, supported P-256 passkey import, and fail-closed rejection
-of unsupported passkey formats. Its synthetic
-reverse-backup attachment is uploaded through an opaque FIFO to verify download
-and restoration; it does not claim that Rust can yet preserve KeePass attachment
-names on upload, and it does not verify WebAuthn sign-in.
+of unsupported passkey formats. It also verifies a browser WebAuthn assertion
+using the imported passkey in a virtual authenticator, but does not exercise the
+Bitwarden browser extension. Passkey IDs are normalized from KeePassXC's
+base64url byte representation into Bitwarden's credential ID format in both
+transfer directions.
 
 This builds the Rust CLI/test runner, starts a disposable Vaultwarden instance,
 creates a random test-only account, and configures trusted local HTTPS automatically.
@@ -324,9 +325,10 @@ This only reads the KeePass database and prints a summary; it does not contact
 or write to Vaultwarden.
 The mutation-only `--bw-cli` and `--bw-attachments` workflows cannot be combined
 with `--dry-run`; those combinations stop before importing or uploading data.
-Dry-run summaries include a passkey count. Live KeePass-to-Vaultwarden imports
-use the native Bitwarden JSON passkey format for databases whose entries are all
-supported P-256/ECDSA passkeys. Vaultwarden-to-KeePass backups map native
+Dry-run summaries include a passkey count. The Rust CLI imports databases whose
+entries are all supported P-256/ECDSA passkeys using the native Bitwarden JSON
+passkey format.
+Vaultwarden-to-KeePass backups map native
 `login.fido2Credentials` records into protected KeePassXC `KPEX_PASSKEY_*`
 attributes. Unsupported algorithms or incomplete credentials stop before target
 changes or destination writes. Mixed databases containing both passkey and
@@ -362,7 +364,10 @@ scripts/mirror_keepass_to_vaultwarden \
 ```
 
 The Rust CLI serializes supported KeePass data to XML in memory and passes it
-to `bw import keepass2xml --organizationid ...`. Vaultwarden receives the
+to `bw import keepass2xml --organizationid ...` for ordinary entries. Supported
+passkey-only databases use the native Bitwarden JSON `bitwardenjson` import
+route; mixed databases and unsupported passkeys are rejected before writes.
+Vaultwarden receives the
 Bitwarden-encrypted records; no plaintext cipher POST is used. Before the
 handoff, the workflow confirms that `bw status` reports the same server as
 `vaultwarden_url`. The CLI session key is intentionally not stored in the

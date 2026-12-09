@@ -11,9 +11,9 @@ RUN cargo build --locked --release \
 
 FROM node:22-bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates openssl \
+    && apt-get install -y --no-install-recommends ca-certificates chromium openssl \
     && rm -rf /var/lib/apt/lists/* \
-    && npm install --global @bitwarden/cli@2025.12.0 selfsigned@3.0.1 \
+    && npm install --global @bitwarden/cli@2025.12.0 puppeteer-core@24.31.0 selfsigned@3.0.1 \
     && npm cache clean --force
 COPY --from=rust /build/target/release/mirrorvault /usr/local/bin/mirrorvault
 COPY --from=rust /live-round-trip /usr/local/bin/live-round-trip

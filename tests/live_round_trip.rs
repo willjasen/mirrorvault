@@ -104,6 +104,13 @@ fn fixture_private_key_pem() -> String {
     pem
 }
 
+fn fixture_credential_id() -> String {
+    URL_SAFE_NO_PAD.encode([
+        0xa3, 0xe1, 0x5f, 0x8b, 0x27, 0xc1, 0x42, 0xae, 0x90, 0xcf, 0xa6, 0x15, 0xad, 0x87, 0x85,
+        0x4f,
+    ])
+}
+
 #[test]
 #[ignore = "requires a disposable local HTTPS Vaultwarden instance and unlocked Bitwarden CLI"]
 fn rust_live_round_trip_preserves_attachments_history_and_destinations() {
@@ -181,12 +188,9 @@ fn rust_live_round_trip_preserves_attachments_history_and_destinations() {
         let mut root = supported_passkey_database.root_mut();
         let mut entry = root.add_entry();
         entry.set_unprotected(fields::TITLE, "Synthetic supported passkey");
-        entry.set_unprotected(
-            "KPEX_PASSKEY_CREDENTIAL_ID",
-            "a3e15f8b-27c1-42ae-90cf-a615ad87854f",
-        );
+        entry.set_unprotected("KPEX_PASSKEY_CREDENTIAL_ID", &fixture_credential_id());
         entry.set_protected("KPEX_PASSKEY_PRIVATE_KEY_PEM", fixture_private_key_pem());
-        entry.set_unprotected("KPEX_PASSKEY_RELYING_PARTY", "webauthn.io");
+        entry.set_unprotected("KPEX_PASSKEY_RELYING_PARTY", "localhost");
         entry.set_unprotected("KPEX_PASSKEY_USERNAME", "KPXC_BITWARDEN");
         entry.set_protected(
             "KPEX_PASSKEY_USER_HANDLE",
@@ -231,7 +235,7 @@ fn rust_live_round_trip_preserves_attachments_history_and_destinations() {
         credentials[0]["credentialId"],
         "a3e15f8b-27c1-42ae-90cf-a615ad87854f"
     );
-    assert_eq!(credentials[0]["rpId"], "webauthn.io");
+    assert_eq!(credentials[0]["rpId"], "localhost");
     assert_eq!(credentials[0]["keyAlgorithm"], "ECDSA");
     assert_eq!(credentials[0]["keyCurve"], "P-256");
 
@@ -514,7 +518,7 @@ fn rust_live_round_trip_preserves_attachments_history_and_destinations() {
                 .get("KPEX_PASSKEY_CREDENTIAL_ID")
                 .map(|value| value.get().to_string())
                 .as_deref(),
-            Some("a3e15f8b-27c1-42ae-90cf-a615ad87854f")
+            Some(fixture_credential_id().as_str())
         );
         assert_eq!(
             passkeys[0]
@@ -522,7 +526,7 @@ fn rust_live_round_trip_preserves_attachments_history_and_destinations() {
                 .get("KPEX_PASSKEY_RELYING_PARTY")
                 .map(|value| value.get().to_string())
                 .as_deref(),
-            Some("webauthn.io")
+            Some("localhost")
         );
         assert_eq!(
             passkeys[0]
