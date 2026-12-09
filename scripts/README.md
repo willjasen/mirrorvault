@@ -10,6 +10,9 @@
   local Vaultwarden instance and runs the Rust live integration test. Requires
   Docker Engine/Desktop and Compose; no existing vault or credentials are
   used. Containers and memory-backed test data are removed automatically.
+- [`tests/test_docker_entrypoint.sh`](tests/test_docker_entrypoint.sh) — verifies
+  that the Docker entrypoint defaults to a non-root process and rejects
+  PUID/PGID values of 0. Requires Docker Engine/Desktop.
 
 The retired Python synchronization CLI, its tests, and its dependencies were
 removed. Run `cargo test --locked` for the Rust suite and
