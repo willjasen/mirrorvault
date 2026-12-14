@@ -99,6 +99,7 @@ struct SourceDatabase {
 }
 
 fn iter_kdbx_files(path: &Path) -> Result<Vec<PathBuf>> {
+    security::validate_untrusted_path(path)?;
     if path.is_file() {
         if path
             .extension()
@@ -1016,6 +1017,8 @@ fn merge_attachment_metadata(
 }
 
 fn publish_backup(source: &Path, destination: &Path, overwrite: bool) -> Result<()> {
+    let source = security::validate_existing_file(source)?;
+    let destination = security::prepare_write_path(destination)?;
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)
@@ -1042,11 +1045,11 @@ fn publish_backup(source: &Path, destination: &Path, overwrite: bool) -> Result<
 
     if overwrite {
         staged
-            .persist(destination)
+            .persist(&destination)
             .map_err(|error| error.error)
             .with_context(|| format!("could not publish {}", destination.display()))?;
     } else {
-        match staged.persist_noclobber(destination) {
+        match staged.persist_noclobber(&destination) {
             Ok(_) => {}
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 bail!(

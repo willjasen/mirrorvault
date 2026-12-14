@@ -1,3 +1,4 @@
+use crate::security;
 use anyhow::{Context, Result, bail};
 use base64::{
     Engine as _,
@@ -133,6 +134,7 @@ pub struct BackupResult {
 }
 
 pub fn open_database(path: &Path, password: &str, key_file: Option<&Path>) -> Result<Database> {
+    security::validate_untrusted_path(path)?;
     let mut source =
         File::open(path).with_context(|| format!("could not open {}", path.display()))?;
     let mut key = DatabaseKey::new();
@@ -140,6 +142,7 @@ pub fn open_database(path: &Path, password: &str, key_file: Option<&Path>) -> Re
         key = key.with_password(password);
     }
     if let Some(key_file) = key_file {
+        security::validate_untrusted_path(key_file)?;
         let mut file = File::open(key_file)
             .with_context(|| format!("could not open key file {}", key_file.display()))?;
         key = key.with_keyfile(&mut file)?;
@@ -752,6 +755,7 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
     attachments: &BTreeMap<String, (String, Vec<u8>)>,
 ) -> Result<BackupResult> {
     validate_vaultwarden_export(vault_export)?;
+    let db_path = security::prepare_write_path(&db_path)?;
     if db_path.exists() && !overwrite {
         bail!(
             "{} already exists. Pass --overwrite-backup to replace it.",
@@ -762,7 +766,7 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
         fs::create_dir_all(parent)?;
     }
     if db_path.exists() {
-        fs::remove_file(db_path)?;
+        fs::remove_file(&db_path)?;
     }
 
     let mut database = Database::new();
@@ -1035,16 +1039,17 @@ pub fn backup_vaultwarden_to_keepass_with_attachments(
         key = key.with_password(password);
     }
     if let Some(key_file) = key_file {
+        security::validate_untrusted_path(key_file)?;
         let mut file = File::open(key_file)
             .with_context(|| format!("could not open key file {}", key_file.display()))?;
         key = key.with_keyfile(&mut file)?;
     }
-    let mut file =
-        File::create(db_path).with_context(|| format!("could not create {}", db_path.display()))?;
+    let mut file = File::create(&db_path)
+        .with_context(|| format!("could not create {}", db_path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(db_path, fs::Permissions::from_mode(0o600))
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600))
             .with_context(|| format!("could not restrict {}", db_path.display()))?;
     }
     database

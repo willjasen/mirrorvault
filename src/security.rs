@@ -9,9 +9,65 @@ use p256::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePublicKey, LineEnding
 use rand_core::OsRng;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
+
+pub fn validate_untrusted_path(path: &Path) -> Result<()> {
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        bail!(
+            "Unsafe path: parent directory traversal is not allowed: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_existing_file(path: &Path) -> Result<PathBuf> {
+    validate_untrusted_path(path)?;
+    let canonical =
+        fs::canonicalize(path).with_context(|| format!("could not resolve {}", path.display()))?;
+    if !canonical.is_file() {
+        bail!("Expected a regular file: {}", path.display());
+    }
+    Ok(canonical)
+}
+
+pub fn validate_existing_directory(path: &Path) -> Result<PathBuf> {
+    validate_untrusted_path(path)?;
+    let canonical =
+        fs::canonicalize(path).with_context(|| format!("could not resolve {}", path.display()))?;
+    if !canonical.is_dir() {
+        bail!("Expected a directory: {}", path.display());
+    }
+    Ok(canonical)
+}
+
+pub fn prepare_write_path(path: &Path) -> Result<PathBuf> {
+    validate_untrusted_path(path)?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
+        let canonical_parent = fs::canonicalize(parent)
+            .with_context(|| format!("could not resolve {}", parent.display()))?;
+        if let Some(file_name) = path.file_name() {
+            if fs::symlink_metadata(canonical_parent.join(file_name)).is_ok() {
+                let metadata = fs::symlink_metadata(canonical_parent.join(file_name))?;
+                if metadata.file_type().is_symlink() {
+                    bail!("Refusing to write through symlink: {}", path.display());
+                }
+            }
+            return Ok(canonical_parent.join(file_name));
+        }
+    }
+    Ok(path.to_path_buf())
+}
 
 pub fn validate_vaultwarden_url(url: &str) -> Result<()> {
     let parsed = url::Url::parse(url).context("vaultwarden_url must be a valid HTTPS URL")?;
@@ -398,6 +454,7 @@ fn encrypt_ciphertext(data: &[u8], recipient: &str) -> Result<Vec<u8>> {
 }
 
 fn commit_ciphertext(ciphertext: &[u8], encrypted_path: &Path) -> Result<()> {
+    let encrypted_path = prepare_write_path(encrypted_path)?;
     if let Some(parent) = encrypted_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -430,29 +487,27 @@ pub fn write_secure_temp_artifact(
     let (private, _) = signing_keys(key_dir, true)?;
     let signature: Signature = private.sign(&ciphertext);
     commit_ciphertext(&ciphertext, encrypted_path)?;
-    fs::write(
-        encrypted_path.with_added_extension("sig"),
-        signature.to_der().as_bytes(),
-    )
-    .context("could not write artifact signature")
+    let signature_path = prepare_write_path(&encrypted_path.with_added_extension("sig"))?;
+    fs::write(signature_path, signature.to_der().as_bytes())
+        .context("could not write artifact signature")
 }
 
 pub fn decrypt_file(encrypted_path: &Path, identity: &str) -> Result<Vec<u8>> {
+    let encrypted_path = validate_existing_file(encrypted_path)?;
     decrypt_ciphertext(
-        &fs::read(encrypted_path).context("could not read encrypted artifact")?,
+        &fs::read(&encrypted_path).context("could not read encrypted artifact")?,
         identity,
     )
 }
 
 pub fn sign_file(path: &Path, key_dir: &Path) -> Result<()> {
+    let path = validate_existing_file(path)?;
     let (private, _) = signing_keys(key_dir, true)?;
-    let data = fs::read(path).context("could not read encrypted artifact for signing")?;
+    let data = fs::read(&path).context("could not read encrypted artifact for signing")?;
     let signature: Signature = private.sign(&data);
-    fs::write(
-        path.with_added_extension("sig"),
-        signature.to_der().as_bytes(),
-    )
-    .context("could not write artifact signature")?;
+    let signature_path = prepare_write_path(&path.with_added_extension("sig"))?;
+    fs::write(signature_path, signature.to_der().as_bytes())
+        .context("could not write artifact signature")?;
     Ok(())
 }
 
@@ -466,9 +521,10 @@ fn verify_ciphertext_signature(data: &[u8], signature: &[u8], key_dir: &Path) ->
 }
 
 pub fn verify_signature(path: &Path, key_dir: &Path) -> Result<()> {
-    let data = fs::read(path).context("could not read encrypted artifact for verification")?;
-    let signature =
-        fs::read(path.with_added_extension("sig")).context("could not read artifact signature")?;
+    let path = validate_existing_file(path)?;
+    let data = fs::read(&path).context("could not read encrypted artifact for verification")?;
+    let signature_path = validate_existing_file(&path.with_added_extension("sig"))?;
+    let signature = fs::read(signature_path).context("could not read artifact signature")?;
     verify_ciphertext_signature(&data, &signature, key_dir)
 }
 
@@ -488,9 +544,10 @@ pub fn decrypt_verified_file(
     identity: &str,
     key_dir: &Path,
 ) -> Result<Vec<u8>> {
-    let data = fs::read(encrypted_path).context("could not read encrypted artifact")?;
-    let signature = fs::read(encrypted_path.with_added_extension("sig"))
-        .context("could not read artifact signature")?;
+    let encrypted_path = validate_existing_file(encrypted_path)?;
+    let data = fs::read(&encrypted_path).context("could not read encrypted artifact")?;
+    let signature_path = validate_existing_file(&encrypted_path.with_added_extension("sig"))?;
+    let signature = fs::read(signature_path).context("could not read artifact signature")?;
     verify_ciphertext_signature(&data, &signature, key_dir)?;
     decrypt_ciphertext(&data, identity)
 }
@@ -500,6 +557,23 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
+
+    #[test]
+    fn untrusted_paths_reject_parent_traversal() {
+        assert!(validate_untrusted_path(Path::new("../outside")).is_err());
+        assert!(validate_untrusted_path(Path::new("safe/nested/file.age")).is_ok());
+    }
+
+    #[test]
+    fn write_paths_reject_existing_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("outside.age");
+        fs::write(&target, b"outside").unwrap();
+        let link = root.path().join("artifact.age");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(prepare_write_path(&link).is_err());
+    }
 
     #[test]
     fn exports_are_encrypted_only_to_the_receiving_side_and_tampering_is_rejected() {
