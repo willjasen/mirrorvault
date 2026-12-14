@@ -16,6 +16,7 @@ pub struct Config {
 }
 
 pub fn load_config(path: &Path) -> Result<Config> {
+    security::validate_untrusted_path(path)?;
     if path.extension().is_none_or(|extension| extension != "age") {
         bail!(
             "Configuration must be age-encrypted (.age); use --encrypt-config with JSON on stdin."
@@ -48,6 +49,7 @@ fn load_config_with_identity(path: &Path, identity: &str) -> Result<Config> {
 }
 
 pub fn save_config(path: &Path, data: &[u8], identity: &str) -> Result<()> {
+    security::validate_untrusted_path(path)?;
     if path.extension().is_none_or(|extension| extension != "age") {
         bail!("Encrypted configuration must have an .age extension.");
     }
