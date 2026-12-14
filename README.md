@@ -302,6 +302,12 @@ attachment download, the Rust CLI also compares the configured
 stops the run. If the CLI is logged in to another server, log out, configure
 the intended server, and log in again before retrying.
 
+Bitwarden organization, item, and attachment identifiers used in CLI arguments
+must start with an ASCII letter or digit and contain only ASCII letters, digits,
+hyphens, and underscores. The optional `bw_cli` configuration selects an
+executable and must only be set in trusted configuration; it is not a sandbox
+for untrusted programs. The default executable is `bw` on `PATH`.
+
 Secret values are not accepted as CLI arguments. Configure KeePass passwords
 and Vaultwarden API keys in the age-encrypted `config.json.age`, or use the
 local web interface.
