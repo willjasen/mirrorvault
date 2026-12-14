@@ -26,4 +26,7 @@ RUN curl -fsSL "https://github.com/bitwarden/clients/releases/download/browser-v
 COPY --from=rust /build/target/release/mirrorvault /usr/local/bin/mirrorvault
 COPY --from=rust /live-round-trip /usr/local/bin/live-round-trip
 COPY tests/docker/run.mjs /opt/run.mjs
+RUN chown -R node:node /opt/run.mjs /work 2>/dev/null || true
+ENV TMPDIR=/tmp
+USER node
 ENTRYPOINT ["sh", "-c", "Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp >/tmp/xvfb.log 2>&1 & exec env DISPLAY=:99 node /opt/run.mjs"]

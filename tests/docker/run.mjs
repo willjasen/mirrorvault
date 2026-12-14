@@ -94,9 +94,10 @@ async function setupTLS() {
       ] },
     ],
   });
-  // Only the public certificate is written to the trust store.
-  writeFileSync("/usr/local/share/ca-certificates/roundtrip.crt", certificate);
-  await command("update-ca-certificates", []);
+  const certificatePath = "/tmp/roundtrip.crt";
+  writeFileSync(certificatePath, certificate);
+  process.env.NODE_EXTRA_CA_CERTS = certificatePath;
+  process.env.SSL_CERT_FILE = certificatePath;
   proxy = https.createServer({ key: privateKey, cert: certificate }, (req, res) => {
     const upstream = http.request({
       hostname: "127.0.0.1", port: 8080, path: req.url,
@@ -382,7 +383,7 @@ async function main() {
   await register(certificate, email, password);
   const env = {
     ...process.env, BW_PASSWORD: password,
-    NODE_EXTRA_CA_CERTS: "/usr/local/share/ca-certificates/roundtrip.crt",
+    NODE_EXTRA_CA_CERTS: "/tmp/roundtrip.crt",
   };
   console.log("Configuring and authenticating Bitwarden CLI.");
   await command("bw", ["config", "server", url], env);

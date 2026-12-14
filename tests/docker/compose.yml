@@ -25,5 +25,5 @@ services:
       TMPDIR: /work
       BITWARDENCLI_APPDATA_DIR: /work/bw
     tmpfs:
-      - /work:mode=0700
-      - /tmp:mode=0700
+      - /work:uid=1000,gid=1000,mode=0700
+      - /tmp:uid=1000,gid=1000,mode=0700

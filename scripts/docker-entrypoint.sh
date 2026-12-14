@@ -24,10 +24,13 @@ if [ "$gid" -eq 0 ]; then
     exit 1
 fi
 
-chown "$uid:$gid" /state /run/mirrorvault /tmp
-if ! chown "$uid:$gid" /exports 2>/dev/null && ! gosu "$uid:$gid" test -w /exports; then
-    echo "The backup directory is not writable by PUID:PGID." >&2
+if [ "$(id -u)" -ne "$uid" ] || [ "$(id -g)" -ne "$gid" ]; then
+    echo "PUID/PGID must match the non-root Docker user." >&2
+    exit 1
+fi
+if [ "$(id -u)" -eq 0 ]; then
+    echo "The container must run as a non-root user." >&2
     exit 1
 fi
 
-exec gosu "$uid:$gid" "$@"
+exec "$@"
