@@ -8,8 +8,6 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
-      PUID: "${PUID:-1000}"
-      PGID: "${PGID:-1000}"
       BITWARDENCLI_APPDATA_DIR: /state
       MIRRORVAULT_OUTPUT_DIR: /exports
       MIRRORVAULT_TEMP_DIR: /run/mirrorvault/temp

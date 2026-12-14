@@ -243,7 +243,7 @@ it is mounted read-only at `/data`. The backup directory is mounted at
 
 ```bash
 mkdir -p data exports
-PUID="$(id -u)" PGID="$(id -g)" docker compose up --build
+docker compose up --build
 ```
 
 By default the service mounts `./data` and `./exports`. To use another source
@@ -257,8 +257,8 @@ For live Vaultwarden operations, configure and log into the Bitwarden CLI in
 the running container:
 
 ```bash
-docker compose exec --user "$(id -u):$(id -g)" web bw config server https://vault.example.com
-docker compose exec --user "$(id -u):$(id -g)" web bw login --apikey
+docker compose exec web bw config server https://vault.example.com
+docker compose exec web bw login --apikey
 ```
 
 The CLI state, encrypted staging files, and temporary signing keys live in

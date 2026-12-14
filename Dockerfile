@@ -12,7 +12,6 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
-        gosu \
         openssl \
         python3 \
     && rm -rf /var/lib/apt/lists/*
@@ -29,6 +28,7 @@ COPY scripts/web_frontend.py /app/scripts/web_frontend.py
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 755 /usr/local/bin/docker-entrypoint.sh \
     && mkdir -p /state /exports /run/mirrorvault \
+    && chown -R node:node /state /exports /run/mirrorvault \
     && chmod 755 /state /exports /run/mirrorvault
 
 ENV HOME=/tmp \
@@ -41,5 +41,6 @@ ENV HOME=/tmp \
 
 EXPOSE 8765
 
+USER node
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["python3", "scripts/web_frontend.py", "--host", "0.0.0.0", "--port", "8765"]
