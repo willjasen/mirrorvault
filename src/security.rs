@@ -331,6 +331,9 @@ fn run_with_fifo_timeout(
     if command.is_empty() {
         bail!("secure FIFO command cannot be empty");
     }
+    if command[0] == "{fifo}" || command[1..].iter().filter(|part| *part == "{fifo}").count() > 1 {
+        bail!("secure FIFO command has an invalid handoff placeholder");
+    }
     let (_handoff_dir, fifo) = create_secure_handoff_fifo(staging_dir, display_name)?;
 
     let resolved: Vec<_> = command
@@ -680,6 +683,24 @@ mod tests {
 
         assert!(run_with_fifo(&command, b"synthetic data", staging.path(), "sample.xml").is_err());
         assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn fifo_rejects_placeholder_as_executable_or_multiple_arguments() {
+        let staging = tempfile::tempdir().unwrap();
+        for command in [
+            vec!["{fifo}".to_string()],
+            vec![
+                "/bin/true".to_string(),
+                "{fifo}".to_string(),
+                "{fifo}".to_string(),
+            ],
+        ] {
+            let error = run_with_fifo(&command, b"synthetic data", staging.path(), "sample.xml")
+                .unwrap_err();
+            assert!(error.to_string().contains("invalid handoff placeholder"));
+            assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
+        }
     }
 
     #[test]

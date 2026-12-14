@@ -359,3 +359,70 @@ esac
         assert_eq!(attachment.get(), b"synthetic attachment content");
     }
 }
+
+#[test]
+fn reverse_backup_rejects_hostile_identifiers_before_attachment_download() {
+    let root = tempfile::tempdir().unwrap();
+    let bw = root.path().join("mock-bw");
+    let marker = root.path().join("download-attempted");
+    fs::write(
+        &bw,
+        r#"#!/bin/sh
+case "$1 $2" in
+  "status ") printf '%s' '{"status":"unlocked","serverUrl":"https://localhost"}' ;;
+  "--raw export") printf '%s' "$TEST_EXPORT" ;;
+  "list items") printf '%s' "$TEST_ITEMS" ;;
+  "get attachment") touch "$TEST_MARKER"; exit 1 ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bw, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = root.path().join("config.json.age");
+    let temp = root.path().join("temp");
+    let (identity, _) = mirrorvault::security::generate_age_identity().unwrap();
+    mirrorvault::config::save_config(
+        &config,
+        &serde_json::to_vec(&json!({"global": {
+            "bw_cli": bw,
+            "temp_dir": temp,
+            "key_dir": root.path().join("keys"),
+            "keepass_password": PASSWORD
+        }}))
+        .unwrap(),
+        &identity,
+    )
+    .unwrap();
+
+    for (item_id, attachment_id, expected) in [
+        ("item-1", "--help", "attachment"),
+        ("--help", "attachment-1", "item"),
+    ] {
+        let export = json!({"folders": [], "items": [{
+            "id": item_id, "type": 1, "name": "Synthetic", "login": {}
+        }]});
+        let items = json!([{"id": item_id, "attachments": [{
+            "id": attachment_id, "fileName": "fixture.txt"
+        }]}]);
+        let output = Command::new(env!("CARGO_BIN_EXE_mirrorvault"))
+            .args(["--vaultwarden-to-keepass", "--config-file"])
+            .arg(&config)
+            .arg("--backup-db")
+            .arg(root.path().join("backup.kdbx"))
+            .env("BW_SESSION", "synthetic-session")
+            .env("MIRRORVAULT_CONFIG_IDENTITY", &identity)
+            .env("TEST_EXPORT", export.to_string())
+            .env("TEST_ITEMS", items.to_string())
+            .env("TEST_MARKER", &marker)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("Invalid Vaultwarden {expected} identifier"))
+        );
+        assert!(!marker.exists());
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+    }
+}

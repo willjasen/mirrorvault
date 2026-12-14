@@ -227,6 +227,7 @@ fn resolve_bw_org_id(
     bw: &str,
 ) -> Result<Option<String>> {
     if let Some(id) = organization_id.filter(|value| !value.is_empty()) {
+        validate_bw_identifier(id, "organization")?;
         return Ok(Some(id.to_string()));
     }
     let Some(name) = organization_name.filter(|value| !value.is_empty()) else {
@@ -242,9 +243,23 @@ fn resolve_bw_org_id(
     let organizations: Vec<Value> = serde_json::from_slice(&listed.stdout)
         .context("Could not parse organizations returned by the Bitwarden CLI.")?;
     let org_id = find_bw_org_id(name, &organizations);
-    org_id
-        .map(Some)
-        .ok_or_else(|| anyhow::anyhow!("Could not find Vaultwarden organization named {name:?}."))
+    let org_id = org_id.ok_or_else(|| {
+        anyhow::anyhow!("Could not find Vaultwarden organization named {name:?}.")
+    })?;
+    validate_bw_identifier(&org_id, "organization")?;
+    Ok(Some(org_id))
+}
+
+fn validate_bw_identifier(id: &str, kind: &str) -> Result<()> {
+    let mut bytes = id.bytes();
+    if !bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        bail!("Invalid Vaultwarden {kind} identifier.");
+    }
+    Ok(())
 }
 
 fn find_bw_org_id(name: &str, organizations: &[Value]) -> Option<String> {
@@ -1197,6 +1212,8 @@ fn reverse_backup(
                                 "Attachment metadata is missing: item identifier is unavailable."
                             );
                         }
+                        validate_bw_identifier(attachment_id, "attachment")?;
+                        validate_bw_identifier(item_id, "item")?;
                         let mut command = vec![
                             bw.to_string(),
                             "get".to_string(),
@@ -1963,6 +1980,38 @@ esac
             Some("org-123")
         );
         assert!(find_bw_org_id("Missing Org", &organizations).is_none());
+    }
+
+    #[test]
+    fn organization_identifiers_reject_option_and_placeholder_injection() {
+        for id in ["--help", "{fifo}", "org id", "org\nid", ""] {
+            assert!(validate_bw_identifier(id, "organization").is_err());
+        }
+        for id in ["org-123", "A_b-9", "8ff0aa10-1234-5678-abcd-123456789abc"] {
+            assert!(validate_bw_identifier(id, "organization").is_ok());
+        }
+        assert!(resolve_bw_org_id(None, Some("--help"), "unused").is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolved_organization_id_is_validated_before_use() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let bw = directory.path().join("mock-bw");
+        std::fs::write(
+            &bw,
+            "#!/bin/sh\nprintf '%s' '[{\"name\":\"Example\",\"id\":\"--help\"}]'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bw, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = resolve_bw_org_id(Some("Example"), None, bw.to_str().unwrap()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Invalid Vaultwarden organization")
+        );
     }
 
     #[test]
