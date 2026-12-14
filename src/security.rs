@@ -4,9 +4,8 @@ use p256::ecdsa::{
     Signature, SigningKey, VerifyingKey,
     signature::{Signer, Verifier},
 };
-use p256::elliptic_curve::zeroize::Zeroizing;
+use p256::elliptic_curve::{Generate, zeroize::Zeroizing};
 use p256::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePublicKey, LineEnding};
-use rand_core::OsRng;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -406,7 +405,7 @@ fn signing_keys(key_dir: &Path, create: bool) -> Result<(SigningKey, VerifyingKe
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(key_dir, fs::Permissions::from_mode(0o700))?;
         }
-        let secret = p256::SecretKey::random(&mut OsRng);
+        let secret = p256::SecretKey::generate();
         let private_pem = secret.to_sec1_pem(LineEnding::LF)?;
         let public_pem = secret.public_key().to_public_key_pem(LineEnding::LF)?;
         let recipient = age_recipient(&identity)?;
