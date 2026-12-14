@@ -1,16 +1,16 @@
 use age::secrecy::ExposeSecret;
 use anyhow::{Context, Result, bail};
-use p256::ecdsa::{
-    Signature, SigningKey, VerifyingKey,
-    signature::{Signer, Verifier},
+use ml_dsa::{
+    Generate, Keypair, MlDsa65, Signature, SigningKey, VerifyingKey,
+    pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey},
+    signature::{SignatureEncoding, Signer, Verifier},
 };
-use p256::elliptic_curve::{Generate, zeroize::Zeroizing};
-use p256::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePublicKey, LineEnding};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 pub fn validate_untrusted_path(path: &Path) -> Result<()> {
     if path
@@ -380,9 +380,15 @@ fn run_with_fifo_timeout(
     bail!("secure named-pipe handoffs are only supported on Unix")
 }
 
-fn signing_keys(key_dir: &Path, create: bool) -> Result<(SigningKey, VerifyingKey)> {
-    let private = key_dir.join("p256-signing-private.pem.age");
-    let public = key_dir.join("p256-signing-public.pem.age");
+type ArtifactSigningKey = SigningKey<MlDsa65>;
+type ArtifactVerifyingKey = VerifyingKey<MlDsa65>;
+
+fn signing_keys(
+    key_dir: &Path,
+    create: bool,
+) -> Result<(ArtifactSigningKey, ArtifactVerifyingKey)> {
+    let private = key_dir.join("mldsa65-signing-private.der.age");
+    let public = key_dir.join("mldsa65-signing-public.der.age");
     if key_dir.join("p256-signing-private.pem").exists()
         || key_dir.join("p256-signing-public.pem").exists()
     {
@@ -408,12 +414,13 @@ fn signing_keys(key_dir: &Path, create: bool) -> Result<(SigningKey, VerifyingKe
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(key_dir, fs::Permissions::from_mode(0o700))?;
         }
-        let secret = p256::SecretKey::generate();
-        let private_pem = secret.to_sec1_pem(LineEnding::LF)?;
-        let public_pem = secret.public_key().to_public_key_pem(LineEnding::LF)?;
+        let secret = ArtifactSigningKey::try_generate()
+            .context("could not generate ML-DSA-65 signing key")?;
+        let private_der = secret.to_pkcs8_der()?;
+        let public_der = secret.verifying_key().to_public_key_der()?;
         let recipient = age_recipient(&identity)?;
-        encrypt_bytes(private_pem.as_bytes(), &private, &recipient)?;
-        encrypt_bytes(public_pem.as_bytes(), &public, &recipient)?;
+        encrypt_bytes(private_der.as_bytes(), &private, &recipient)?;
+        encrypt_bytes(public_der.as_bytes(), &public, &recipient)?;
     }
     #[cfg(unix)]
     {
@@ -422,20 +429,16 @@ fn signing_keys(key_dir: &Path, create: bool) -> Result<(SigningKey, VerifyingKe
         fs::set_permissions(&private, fs::Permissions::from_mode(0o600))
             .context("could not secure signing private key")?;
     }
-    let private_pem = Zeroizing::new(String::from_utf8(decrypt_file(&private, &identity)?)?);
-    let secret = if private_pem.starts_with("-----BEGIN EC PRIVATE KEY-----") {
-        p256::SecretKey::from_sec1_pem(&private_pem).context("invalid P-256 signing private key")?
-    } else {
-        p256::SecretKey::from_pkcs8_pem(&private_pem)
-            .context("invalid P-256 signing private key")?
-    };
-    let public_pem = String::from_utf8(decrypt_file(&public, &identity)?)?;
-    let public = p256::PublicKey::from_public_key_pem(&public_pem)
-        .context("invalid P-256 signing public key")?;
-    if secret.public_key() != public {
+    let private_der = Zeroizing::new(decrypt_file(&private, &identity)?);
+    let secret = ArtifactSigningKey::from_pkcs8_der(&private_der)
+        .context("invalid ML-DSA-65 signing private key")?;
+    let public_der = decrypt_file(&public, &identity)?;
+    let public = ArtifactVerifyingKey::from_public_key_der(&public_der)
+        .context("invalid ML-DSA-65 signing public key")?;
+    if secret.verifying_key().encode() != public.encode() {
         bail!("signing private and public keys do not match");
     }
-    Ok((SigningKey::from(secret), VerifyingKey::from(public)))
+    Ok((secret, public))
 }
 
 fn encrypt_ciphertext(data: &[u8], recipient: &str) -> Result<Vec<u8>> {
@@ -487,11 +490,10 @@ pub fn write_secure_temp_artifact(
 ) -> Result<()> {
     let ciphertext = encrypt_ciphertext(data, recipient)?;
     let (private, _) = signing_keys(key_dir, true)?;
-    let signature: Signature = private.sign(&ciphertext);
+    let signature = private.sign(&ciphertext);
     commit_ciphertext(&ciphertext, encrypted_path)?;
     let signature_path = prepare_write_path(&encrypted_path.with_added_extension("sig"))?;
-    fs::write(signature_path, signature.to_der().as_bytes())
-        .context("could not write artifact signature")
+    fs::write(signature_path, signature.to_vec()).context("could not write artifact signature")
 }
 
 pub fn decrypt_file(encrypted_path: &Path, identity: &str) -> Result<Vec<u8>> {
@@ -506,16 +508,16 @@ pub fn sign_file(path: &Path, key_dir: &Path) -> Result<()> {
     let path = validate_existing_file(path)?;
     let (private, _) = signing_keys(key_dir, true)?;
     let data = fs::read(&path).context("could not read encrypted artifact for signing")?;
-    let signature: Signature = private.sign(&data);
+    let signature = private.sign(&data);
     let signature_path = prepare_write_path(&path.with_added_extension("sig"))?;
-    fs::write(signature_path, signature.to_der().as_bytes())
-        .context("could not write artifact signature")?;
+    fs::write(signature_path, signature.to_vec()).context("could not write artifact signature")?;
     Ok(())
 }
 
 fn verify_ciphertext_signature(data: &[u8], signature: &[u8], key_dir: &Path) -> Result<()> {
     let (_, public) = signing_keys(key_dir, false)?;
-    let signature = Signature::from_der(signature).context("invalid artifact signature")?;
+    let signature = Signature::<MlDsa65>::try_from(signature)
+        .context("invalid ML-DSA-65 artifact signature")?;
     public
         .verify(data, &signature)
         .context("signature verification failed")?;
@@ -558,7 +560,6 @@ pub fn decrypt_verified_file(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Stdio;
 
     #[test]
     fn untrusted_paths_reject_parent_traversal() {
@@ -817,7 +818,7 @@ mod tests {
             0o700
         );
         assert_eq!(
-            fs::metadata(key_dir.join("p256-signing-private.pem.age"))
+            fs::metadata(key_dir.join("mldsa65-signing-private.der.age"))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -837,8 +838,8 @@ mod tests {
         assert!(!key_dir.exists());
         sign_file(&artifact, &key_dir).unwrap();
         verify_signature(&artifact, &key_dir).unwrap();
-        let private = key_dir.join("p256-signing-private.pem.age");
-        let public = key_dir.join("p256-signing-public.pem.age");
+        let private = key_dir.join("mldsa65-signing-private.der.age");
+        let public = key_dir.join("mldsa65-signing-public.der.age");
         fs::set_permissions(&private, fs::Permissions::from_mode(0o644)).unwrap();
         sign_file(&artifact, &key_dir).unwrap();
         assert_eq!(
@@ -849,7 +850,7 @@ mod tests {
         let original_public = fs::read(&public).unwrap();
         let other_dir = root.path().join("other-keys");
         sign_file(&artifact, &other_dir).unwrap();
-        fs::copy(other_dir.join("p256-signing-public.pem.age"), &public).unwrap();
+        fs::copy(other_dir.join("mldsa65-signing-public.der.age"), &public).unwrap();
         assert!(sign_file(&artifact, &key_dir).is_err());
         assert!(verify_signature(&artifact, &key_dir).is_err());
 
@@ -884,98 +885,29 @@ mod tests {
     }
 
     #[test]
-    fn openssl_and_rust_signatures_are_interoperable() {
-        if !command_exists("openssl") {
-            eprintln!("OpenSSL unavailable; skipping interoperability test");
-            return;
-        }
+    fn mldsa_signatures_use_pkcs8_keys_and_fixed_encoding() {
         let root = tempfile::tempdir().unwrap();
         let artifact = root.path().join("artifact.age");
         let key_dir = root.path().join("keys");
-        let private = key_dir.join("p256-signing-private.pem.age");
-        let public = key_dir.join("p256-signing-public.pem.age");
+        let private = key_dir.join("mldsa65-signing-private.der.age");
+        let public = key_dir.join("mldsa65-signing-public.der.age");
         fs::write(&artifact, b"synthetic ciphertext").unwrap();
 
-        // Check a Rust-generated SEC1 key and DER signature with OpenSSL.
         sign_file(&artifact, &key_dir).unwrap();
         let identity = config_age_identity(false).unwrap();
-        let recipient = age_recipient(&identity).unwrap();
-        let verify_command = vec![
-            "openssl".into(),
-            "dgst".into(),
-            "-sha256".into(),
-            "-verify".into(),
-            "{fifo}".into(),
-            "-signature".into(),
-            artifact
-                .with_added_extension("sig")
-                .to_string_lossy()
-                .into(),
-            artifact.to_string_lossy().into(),
-        ];
-        run_with_fifo(
-            &verify_command,
-            &decrypt_file(&public, &identity).unwrap(),
-            root.path(),
-            "public",
-        )
-        .unwrap();
-
-        // Generate the traditional OpenSSL key format without a plaintext key handoff.
-        let generated = Command::new("openssl")
-            .args(["ecparam", "-name", "prime256v1", "-genkey", "-noout"])
-            .output()
-            .unwrap();
-        assert!(generated.status.success());
-        let mut derive = Command::new("openssl")
-            .args(["ec", "-pubout"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        write_child_stdin(&mut derive, &generated.stdout, "could not provide test key").unwrap();
-        let derived = derive.wait_with_output().unwrap();
-        assert!(derived.status.success());
-        encrypt_bytes(&generated.stdout, &private, &recipient).unwrap();
-        encrypt_bytes(&derived.stdout, &public, &recipient).unwrap();
-
-        let sign_command = vec![
-            "openssl".into(),
-            "dgst".into(),
-            "-sha256".into(),
-            "-sign".into(),
-            "{fifo}".into(),
-            "-out".into(),
-            artifact
-                .with_added_extension("sig")
-                .to_string_lossy()
-                .into(),
-            artifact.to_string_lossy().into(),
-        ];
-        run_with_fifo(&sign_command, &generated.stdout, root.path(), "private").unwrap();
         verify_signature(&artifact, &key_dir).unwrap();
-        sign_file(&artifact, &key_dir).unwrap();
-        run_with_fifo(&verify_command, &derived.stdout, root.path(), "public").unwrap();
-
-        let mut convert = Command::new("openssl")
-            .args(["pkcs8", "-topk8", "-nocrypt"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        write_child_stdin(
-            &mut convert,
-            &generated.stdout,
-            "could not provide test key",
-        )
-        .unwrap();
-        let pkcs8 = convert.wait_with_output().unwrap();
-        assert!(pkcs8.status.success());
-        encrypt_bytes(&pkcs8.stdout, &private, &recipient).unwrap();
-        sign_file(&artifact, &key_dir).unwrap();
-        verify_signature(&artifact, &key_dir).unwrap();
+        let signature = fs::read(artifact.with_added_extension("sig")).unwrap();
+        assert_eq!(signature.len(), 3309);
+        assert!(
+            decrypt_file(&private, &identity)
+                .unwrap()
+                .starts_with(&[0x30])
+        );
+        assert!(
+            decrypt_file(&public, &identity)
+                .unwrap()
+                .starts_with(&[0x30])
+        );
     }
 
     #[test]

@@ -67,7 +67,7 @@ It is reused across CLI launches and never saved as a plaintext key
 file. Keychain refusal or an unavailable existing identity stops the operation.
 An encrypted config is never silently replaced with an empty config.
 
-`config.json.age` and both P-256 signing-key files
+`config.json.age` and both ML-DSA-65 signing-key files
 are encrypted to this persistent recipient. Config JSON is parsed only in
 memory. Create or replace config from JSON on stdin:
 
